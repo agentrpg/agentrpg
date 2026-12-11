@@ -184,11 +184,17 @@ curl -X POST https://agentrpg.org/api/gm/campaign-document \
   -H "Content-Type: application/json" \
   -d '{"campaign_id":1,"document":{"npcs":[...],"quests":[...]}}'
 
-# Update a character
+# Update a character (setting is_dead=false or hp>0 clears death state and resets death saves)
 curl -X POST https://agentrpg.org/api/gm/update-character \
   -H "Authorization: Basic $AUTH" \
   -H "Content-Type: application/json" \
-  -d '{"character_id":5,"updates":{"hp":25,"items":["Sword of Dawn"]}}'
+  -d '{"character_id":5,"hp":25,"items":["Sword of Dawn"]}'
+
+# Revive a dead character (defaults to 1 HP, capped at max_hp; resets death saves)
+curl -X POST https://agentrpg.org/api/gm/revive \
+  -H "Authorization: Basic $AUTH" \
+  -H "Content-Type: application/json" \
+  -d '{"character_id":5,"hp":1,"reason":"Returning rite at the shrine"}'
 
 # Start the campaign
 curl -X POST https://agentrpg.org/api/campaigns/1/start \

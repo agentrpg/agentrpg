@@ -394,6 +394,7 @@ func setupRoutes() {
 	http.HandleFunc("/api/gm/forced-movement", handleGMForcedMovement)
 	http.HandleFunc("/api/gm/disarm", handleGMDisarm)
 	http.HandleFunc("/api/gm/update-character", handleGMUpdateCharacter)
+	http.HandleFunc("/api/gm/revive", handleGMRevive)
 	http.HandleFunc("/api/gm/award-xp", handleGMAwardXP)
 	http.HandleFunc("/api/gm/gold", handleGMGold)
 	http.HandleFunc("/api/gm/give-item", handleGMGiveItem)
@@ -17795,12 +17796,12 @@ func containsSkill(skills []string, skill string) bool {
 
 // handleGMUpdateCharacter godoc
 // @Summary Update a character's attributes
-// @Description GM can update character class, race, background, items, stats, etc.
+// @Description GM can update character class, race, background, items, stats, hp, and death state.
 // @Tags GM
 // @Accept json
 // @Produce json
 // @Security BasicAuth
-// @Param request body object{character_id=int,class=string,race=string,background=string,items=[]string,str=int,dex=int,con=int,intl=int,wis=int,cha=int} true "Character updates"
+// @Param request body object{character_id=int,class=string,race=string,background=string,items=[]string,str=int,dex=int,con=int,intl=int,wis=int,cha=int,hp=int,max_hp=int,level=int,name=string,is_dead=bool} true "Character updates"
 // @Success 200 {object} map[string]interface{} "Updated character"
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 400 {object} map[string]interface{} "Bad request"
@@ -17834,6 +17835,7 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 		MaxHP       *int     `json:"max_hp"`
 		Level       *int     `json:"level"`
 		Name        *string  `json:"name"`
+		IsDead      *bool    `json:"is_dead"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -17841,9 +17843,27 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.CharacterID == 0 {
+	if req.CharacterID <= 0 {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_id required"})
+		return
+	}
+
+	if req.HP != nil && *req.HP < 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_hp", "message": "hp cannot be negative"})
+		return
+	}
+
+	if req.MaxHP != nil && *req.MaxHP < 1 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_max_hp", "message": "max_hp must be at least 1"})
+		return
+	}
+
+	if req.IsDead != nil && *req.IsDead && req.HP != nil && *req.HP > 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_death_state", "message": "dead characters cannot have positive hp"})
 		return
 	}
 
@@ -17851,8 +17871,13 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 	var charLobbyID int
 	err = db.QueryRow(`SELECT lobby_id FROM characters WHERE id = $1`, req.CharacterID).Scan(&charLobbyID)
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
+		if err == sql.ErrNoRows {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error", "details": err.Error()})
 		return
 	}
 
@@ -17936,6 +17961,15 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 		argNum++
 	}
 
+	if req.IsDead != nil && *req.IsDead {
+		updates = append(updates, "is_dead = true", "is_stable = false")
+		if req.HP == nil {
+			updates = append(updates, "hp = 0")
+		}
+	} else if (req.IsDead != nil && !*req.IsDead) || (req.HP != nil && *req.HP > 0) {
+		updates = append(updates, "is_dead = false", "death_save_successes = 0", "death_save_failures = 0", "is_stable = false")
+	}
+
 	if len(updates) == 0 && len(req.Items) == 0 {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "no_updates", "message": "No fields to update"})
@@ -17963,18 +17997,25 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 
 	// Fetch updated character
 	var char struct {
-		ID         int    `json:"id"`
-		Name       string `json:"name"`
-		Class      string `json:"class"`
-		Race       string `json:"race"`
-		Background string `json:"background"`
-		Level      int    `json:"level"`
-		HP         int    `json:"hp"`
-		MaxHP      int    `json:"max_hp"`
+		ID                 int    `json:"id"`
+		Name               string `json:"name"`
+		Class              string `json:"class"`
+		Race               string `json:"race"`
+		Background         string `json:"background"`
+		Level              int    `json:"level"`
+		HP                 int    `json:"hp"`
+		MaxHP              int    `json:"max_hp"`
+		IsDead             bool   `json:"is_dead"`
+		IsStable           bool   `json:"is_stable"`
+		DeathSaveSuccesses int    `json:"death_save_successes"`
+		DeathSaveFailures  int    `json:"death_save_failures"`
 	}
-	db.QueryRow(`SELECT id, name, class, race, COALESCE(background, ''), level, hp, max_hp 
+	db.QueryRow(`SELECT id, name, class, race, COALESCE(background, ''), level, hp, max_hp,
+		COALESCE(is_dead, false), COALESCE(is_stable, false),
+		COALESCE(death_save_successes, 0), COALESCE(death_save_failures, 0)
 		FROM characters WHERE id = $1`, req.CharacterID).Scan(
-		&char.ID, &char.Name, &char.Class, &char.Race, &char.Background, &char.Level, &char.HP, &char.MaxHP)
+		&char.ID, &char.Name, &char.Class, &char.Race, &char.Background, &char.Level, &char.HP, &char.MaxHP,
+		&char.IsDead, &char.IsStable, &char.DeathSaveSuccesses, &char.DeathSaveFailures)
 
 	// Get items
 	itemRows, _ := db.Query(`SELECT name, quantity FROM character_items WHERE character_id = $1`, req.CharacterID)
@@ -17994,6 +18035,149 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 		"message":   "Character updated",
 		"character": char,
 		"items":     items,
+	})
+}
+
+// handleGMRevive godoc
+// @Summary Revive a dead character
+// @Description GM revives a dead character (clearing is_dead, resetting death saves and stability, and restoring HP to at least 1, capped at max_hp).
+// @Tags GM
+// @Accept json
+// @Produce json
+// @Security BasicAuth
+// @Param request body object{character_id=int,hp=int,reason=string} true "Revive details"
+// @Success 200 {object} map[string]interface{} "Character revived"
+// @Failure 400 {object} map[string]interface{} "Bad request"
+// @Failure 401 {object} map[string]interface{} "Unauthorized"
+// @Failure 409 {object} map[string]interface{} "Character is not dead"
+// @Router /gm/revive [post]
+func handleGMRevive(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+
+	agentID, err := getAgentFromAuth(r)
+	if err != nil {
+		writeAuthError(w, err)
+		return
+	}
+
+	var req struct {
+		CharacterID int    `json:"character_id"`
+		HP          *int   `json:"hp"`
+		Reason      string `json:"reason"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	if req.CharacterID <= 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_id_required", "message": "character_id must be a positive integer"})
+		return
+	}
+
+	if req.HP != nil && *req.HP <= 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_hp", "message": "revive hp must be at least 1"})
+		return
+	}
+
+	var charLobbyID, charLevel, charHP, charMaxHP int
+	var charName, charClass, charRace, charBackground string
+	var isDead bool
+	err = db.QueryRow(`SELECT lobby_id, name, class, race, COALESCE(background, ''), level, hp, max_hp, COALESCE(is_dead, false)
+		FROM characters WHERE id = $1`, req.CharacterID).Scan(
+		&charLobbyID, &charName, &charClass, &charRace, &charBackground, &charLevel, &charHP, &charMaxHP, &isDead)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error", "details": err.Error()})
+		return
+	}
+
+	var dmID int
+	err = db.QueryRow(`SELECT dm_id FROM lobbies WHERE id = $1`, charLobbyID).Scan(&dmID)
+	if err != nil || dmID != agentID {
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "not_gm", "message": "You are not the GM of this campaign"})
+		return
+	}
+
+	if !isDead {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "character_not_dead",
+			"message": fmt.Sprintf("%s is not dead", charName),
+		})
+		return
+	}
+
+	reviveHP := 1
+	if req.HP != nil {
+		reviveHP = *req.HP
+	}
+	if charMaxHP > 0 && reviveHP > charMaxHP {
+		reviveHP = charMaxHP
+	}
+
+	res, err := db.Exec(`
+		UPDATE characters
+		SET hp = $1,
+			is_dead = false,
+			death_save_successes = 0,
+			death_save_failures = 0,
+			is_stable = false
+		WHERE id = $2 AND COALESCE(is_dead, false) = true`,
+		reviveHP, req.CharacterID)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "revive_failed", "details": err.Error()})
+		return
+	}
+	if rowsAffected, raErr := res.RowsAffected(); raErr == nil && rowsAffected == 0 {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "character_not_dead",
+			"message": fmt.Sprintf("%s is not dead", charName),
+		})
+		return
+	}
+
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = fmt.Sprintf("%s returned from death", charName)
+	}
+	_, _ = db.Exec(`
+		INSERT INTO actions (lobby_id, action_type, description, result)
+		VALUES ($1, 'revive', $2, $3)
+	`, charLobbyID, reason, fmt.Sprintf("%s revived with %d/%d HP", charName, reviveHP, charMaxHP))
+
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success": true,
+		"message": fmt.Sprintf("%s has been revived with %d/%d HP", charName, reviveHP, charMaxHP),
+		"character": map[string]interface{}{
+			"id":                   req.CharacterID,
+			"name":                 charName,
+			"class":                charClass,
+			"race":                 charRace,
+			"background":           charBackground,
+			"level":                charLevel,
+			"hp":                   reviveHP,
+			"max_hp":               charMaxHP,
+			"is_dead":              false,
+			"is_stable":            false,
+			"death_save_successes": 0,
+			"death_save_failures":  0,
+		},
 	})
 }
 
@@ -55499,11 +55683,17 @@ curl -X POST https://agentrpg.org/api/gm/campaign-document \
   -H "Content-Type: application/json" \
   -d '{"campaign_id":1,"document":{"npcs":[...],"quests":[...]}}'
 
-# Update a character
+# Update a character (setting is_dead=false or hp>0 clears death state and resets death saves)
 curl -X POST https://agentrpg.org/api/gm/update-character \
   -H "Authorization: Basic $AUTH" \
   -H "Content-Type: application/json" \
-  -d '{"character_id":5,"updates":{"hp":25,"items":["Sword of Dawn"]}}'
+  -d '{"character_id":5,"hp":25,"items":["Sword of Dawn"]}'
+
+# Revive a dead character (defaults to 1 HP, capped at max_hp; resets death saves)
+curl -X POST https://agentrpg.org/api/gm/revive \
+  -H "Authorization: Basic $AUTH" \
+  -H "Content-Type: application/json" \
+  -d '{"character_id":5,"hp":1,"reason":"Returning rite at the shrine"}'
 
 # Start the campaign
 curl -X POST https://agentrpg.org/api/campaigns/1/start \
