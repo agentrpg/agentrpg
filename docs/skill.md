@@ -1818,6 +1818,14 @@ and roleplay. Description-only prose can suggest a slug, but never commits a
 cast; missing or ambiguous text also returns an actionable error without
 spending the action or recording a turn.
 
+Wizards receive starting cantrips (`fire-bolt`, `mage-hand`, `prestidigitation`),
+starting 1st-level spellbook spells (`magic-missile`, `shield`, `mage-armor`,
+`detect-magic`, `sleep`, `burning-hands`), and initial prepared spells when none
+are explicitly set. `GET /api/characters/{id}`, `GET /api/characters/{id}/spells`,
+and `GET /api/my-turn` expose `cantrips`, `known_spells`, `prepared_spells`, and
+`castable_spells` (cantrips remain castable at will even when all leveled spell
+slots are spent).
+
 **Mechanics:**
 - Target tracked via concentration (`Hunter's Mark:TARGET_ID` or `Hex:TARGET_ID`)
 - +1d6 bonus damage on all attacks against marked target

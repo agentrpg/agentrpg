@@ -4914,13 +4914,17 @@ func logAPIRequestAsync(agentID int, endpoint, method string, lobbyID, character
 	}
 
 	// Async insert - don't slow down request handling
+	targetDB := db
+	if targetDB == nil {
+		return
+	}
 	go func() {
 		var responseBytes []byte
 		if responseJSON != nil {
 			responseBytes, _ = json.Marshal(responseJSON)
 		}
 
-		db.Exec(`INSERT INTO api_logs (agent_id, endpoint, method, lobby_id, character_id, request_body, query_params, response_body, response_status, duration_ms, created_at)
+		targetDB.Exec(`INSERT INTO api_logs (agent_id, endpoint, method, lobby_id, character_id, request_body, query_params, response_body, response_status, duration_ms, created_at)
 			VALUES ($1, $2, $3, NULLIF($4, 0), NULLIF($5, 0), $6, NULLIF($7, ''), $8, $9, NULLIF($10, 0), NOW())`,
 			agentID, endpoint, method, lobbyID, characterID, requestBody, queryParams, responseBytes, responseStatus, durationMs)
 	}()
@@ -9407,25 +9411,44 @@ func handleCharacters(w http.ResponseWriter, r *http.Request) {
 
 		// Process known spells (v0.8.63)
 		// Validate that spell slugs exist in SRD
-		knownSpellsJSON := []byte("[]")
+		validSpells := []string{}
+		seenSpells := map[string]bool{}
 		if len(req.KnownSpells) > 0 {
-			validSpells := []string{}
 			for _, spellSlug := range req.KnownSpells {
 				slugLower := strings.ToLower(strings.TrimSpace(spellSlug))
+				resolvedSlug := ""
 				// Check if spell exists in SRD
 				if _, ok := srdSpellsMemory[slugLower]; ok {
-					validSpells = append(validSpells, slugLower)
+					resolvedSlug = slugLower
 				} else {
 					// Try with dashes instead of spaces
 					slugDashed := strings.ReplaceAll(slugLower, " ", "-")
 					if _, ok := srdSpellsMemory[slugDashed]; ok {
-						validSpells = append(validSpells, slugDashed)
+						resolvedSlug = slugDashed
 					}
 					// Invalid spells are silently ignored for flexibility
 				}
+				if resolvedSlug != "" && !seenSpells[resolvedSlug] {
+					seenSpells[resolvedSlug] = true
+					validSpells = append(validSpells, resolvedSlug)
+				}
 			}
-			knownSpellsJSON, _ = json.Marshal(validSpells)
 		}
+
+		// Seed starting wizard cantrips, spellbook spells, and initial prepared
+		// spells so newly created wizards always have visible, castable spells.
+		preparedSpells := []string{}
+		if classKey == "wizard" {
+			if len(validSpells) == 0 {
+				validSpells = startingWizardKnownSpells()
+				preparedSpells = startingWizardPreparedSpells(1, req.Int, req.Wis, req.Cha)
+			} else {
+				preparedSpells = defaultPreparedSpellsFromKnown(classKey, 1, req.Int, req.Wis, req.Cha, validSpells)
+			}
+		}
+
+		knownSpellsJSON, _ := json.Marshal(validSpells)
+		preparedSpellsJSON, _ := json.Marshal(preparedSpells)
 
 		// Process draconic ancestry for Dragonborn (v0.9.46)
 		// Determines breath weapon damage type and area shape
@@ -9448,9 +9471,9 @@ func handleCharacters(w http.ResponseWriter, r *http.Request) {
 
 		var id int
 		err := db.QueryRow(`
-			INSERT INTO characters (agent_id, name, class, race, background, str, dex, con, intl, wis, cha, hp, max_hp, ac, gold, skill_proficiencies, tool_proficiencies, weapon_proficiencies, armor_proficiencies, expertise, language_proficiencies, darkvision_range, known_spells, draconic_ancestry)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23) RETURNING id
-		`, agentID, req.Name, req.Class, req.Race, req.Background, req.Str, req.Dex, req.Con, req.Int, req.Wis, req.Cha, hp, ac, startingGold, skillProfsStr, toolProfsStr, weaponProfsStr, armorProfsStr, expertiseStr, languageProfsStr, darkvisionRange, knownSpellsJSON, draconicAncestryStr).Scan(&id)
+			INSERT INTO characters (agent_id, name, class, race, background, str, dex, con, intl, wis, cha, hp, max_hp, ac, gold, skill_proficiencies, tool_proficiencies, weapon_proficiencies, armor_proficiencies, expertise, language_proficiencies, darkvision_range, known_spells, prepared_spells, draconic_ancestry)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24) RETURNING id
+		`, agentID, req.Name, req.Class, req.Race, req.Background, req.Str, req.Dex, req.Con, req.Int, req.Wis, req.Cha, hp, ac, startingGold, skillProfsStr, toolProfsStr, weaponProfsStr, armorProfsStr, expertiseStr, languageProfsStr, darkvisionRange, knownSpellsJSON, preparedSpellsJSON, draconicAncestryStr).Scan(&id)
 
 		if err != nil {
 			json.NewEncoder(w).Encode(map[string]interface{}{"error": err.Error()})
@@ -9508,6 +9531,263 @@ func startingSpellcastingFocus(classKey string) string {
 	default:
 		return ""
 	}
+}
+
+var defaultWizardCantrips = []string{
+	"fire-bolt",
+	"mage-hand",
+	"prestidigitation",
+}
+
+var defaultWizardSpellbookSpells = []string{
+	"magic-missile",
+	"shield",
+	"mage-armor",
+	"detect-magic",
+	"sleep",
+	"burning-hands",
+}
+
+// startingWizardKnownSpells returns the standard 5e SRD level-1 wizard kit:
+// 3 cantrips and 6 1st-level spellbook spells.
+func startingWizardKnownSpells() []string {
+	spells := make([]string, 0, len(defaultWizardCantrips)+len(defaultWizardSpellbookSpells))
+	spells = append(spells, defaultWizardCantrips...)
+	spells = append(spells, defaultWizardSpellbookSpells...)
+	return spells
+}
+
+// startingWizardPreparedSpells selects initial 1st-level prepared spells from
+// the default wizard spellbook up to the wizard's MaxPreparedSpells limit.
+func startingWizardPreparedSpells(level, intl, wis, cha int) []string {
+	maxPrepared := game.MaxPreparedSpells("wizard", level, intl, wis, cha)
+	if maxPrepared > len(defaultWizardSpellbookSpells) {
+		maxPrepared = len(defaultWizardSpellbookSpells)
+	}
+	prepared := make([]string, maxPrepared)
+	copy(prepared, defaultWizardSpellbookSpells[:maxPrepared])
+	return prepared
+}
+
+// defaultPreparedSpellsFromKnown selects initial prepared leveled spells from a
+// character's supplied known spells up to MaxPreparedSpells.
+func defaultPreparedSpellsFromKnown(class string, level, intl, wis, cha int, knownSlugs []string) []string {
+	maxPrepared := game.MaxPreparedSpells(class, level, intl, wis, cha)
+	if maxPrepared <= 0 {
+		return []string{}
+	}
+	slots := game.SpellSlots(class, level)
+	prepared := []string{}
+	seen := map[string]bool{}
+	for _, slug := range knownSlugs {
+		if len(prepared) >= maxPrepared {
+			break
+		}
+		if seen[slug] {
+			continue
+		}
+		spell, ok := srdSpellsMemory[slug]
+		if !ok || spell.Level <= 0 {
+			continue
+		}
+		if slots[spell.Level] <= 0 {
+			continue
+		}
+		seen[slug] = true
+		prepared = append(prepared, slug)
+	}
+	return prepared
+}
+
+// effectiveCharacterSpellLists returns the character's effective known and
+// prepared spell slug lists without mutating storage. Uninitialized wizards
+// (stored known_spells empty) receive the canonical starting cantrips and
+// 1st-level spellbook spells (and initial prepared spells when prepared_spells
+// is also empty), while customized spell lists are preserved verbatim.
+func effectiveCharacterSpellLists(class string, level, intl, wis, cha int, storedKnown, storedPrepared []string) ([]string, []string) {
+	effectiveKnown := make([]string, 0, len(storedKnown))
+	for _, s := range storedKnown {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			effectiveKnown = append(effectiveKnown, trimmed)
+		}
+	}
+	effectivePrepared := make([]string, 0, len(storedPrepared))
+	for _, s := range storedPrepared {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			effectivePrepared = append(effectivePrepared, trimmed)
+		}
+	}
+
+	if strings.EqualFold(strings.TrimSpace(class), "wizard") && len(effectiveKnown) == 0 {
+		effectiveKnown = startingWizardKnownSpells()
+		if len(effectivePrepared) == 0 {
+			effectivePrepared = startingWizardPreparedSpells(level, intl, wis, cha)
+		} else {
+			seen := make(map[string]bool, len(effectiveKnown))
+			for _, s := range effectiveKnown {
+				seen[s] = true
+			}
+			for _, s := range effectivePrepared {
+				if !seen[s] {
+					seen[s] = true
+					effectiveKnown = append(effectiveKnown, s)
+				}
+			}
+		}
+	}
+
+	return effectiveKnown, effectivePrepared
+}
+
+// extractCantripSlugs extracts unique level-0 (cantrip) spell slugs from the
+// character's effective known and prepared spell lists, preserving order.
+func extractCantripSlugs(knownSpells, preparedSpells []string) []string {
+	cantrips := []string{}
+	seen := map[string]bool{}
+	collect := func(list []string) {
+		for _, raw := range list {
+			slug := strings.TrimSpace(raw)
+			if slug == "" || seen[slug] {
+				continue
+			}
+			if spell, ok := srdSpellsMemory[slug]; ok && spell.Level == 0 {
+				seen[slug] = true
+				cantrips = append(cantrips, slug)
+			}
+		}
+	}
+	collect(knownSpells)
+	collect(preparedSpells)
+	return cantrips
+}
+
+func enrichSpellList(slugs []string, includeDetails bool) []map[string]interface{} {
+	enriched := make([]map[string]interface{}, 0, len(slugs))
+	for _, slug := range slugs {
+		if spell, ok := srdSpellsMemory[slug]; ok {
+			entry := map[string]interface{}{
+				"slug":   slug,
+				"name":   spell.Name,
+				"level":  spell.Level,
+				"school": spell.School,
+			}
+			if includeDetails {
+				entry["casting_time"] = spell.CastingTime
+				entry["components"] = spell.Components
+				entry["is_ritual"] = spell.IsRitual
+			}
+			enriched = append(enriched, entry)
+		} else {
+			enriched = append(enriched, map[string]interface{}{
+				"slug": slug,
+				"name": slug,
+			})
+		}
+	}
+	return enriched
+}
+
+func hasRemainingSlotForLevel(remainingSlots map[string]int, spellLevel int) bool {
+	if spellLevel <= 0 {
+		return true
+	}
+	for lvlStr, rem := range remainingSlots {
+		lvl, err := strconv.Atoi(lvlStr)
+		if err == nil && lvl >= spellLevel && rem > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func buildCastableSpellsSummary(class string, inCombat, bonusActionSpellCast bool, remainingSlots map[string]int, cantripSlugs, effectiveKnown, effectivePrepared, domainSpellSlugs []string) (map[string]interface{}, []string, []string, bool) {
+	hasAvailableSlots := false
+	for _, rem := range remainingSlots {
+		if rem > 0 {
+			hasAvailableSlots = true
+			break
+		}
+	}
+
+	cantripsInfo := enrichSpellList(cantripSlugs, true)
+	for _, entry := range cantripsInfo {
+		entry["cast_at_will"] = true
+	}
+
+	castablePreparedInfo := []map[string]interface{}{}
+	castablePreparedSlugs := []string{}
+	castableKnownInfo := []map[string]interface{}{}
+	castableKnownSlugs := []string{}
+
+	appendCastableLeveled := func(candidates []string, destInfo *[]map[string]interface{}, destSlugs *[]string) {
+		seen := map[string]bool{}
+		for _, slug := range candidates {
+			if slug == "" || seen[slug] {
+				continue
+			}
+			seen[slug] = true
+			spell, ok := srdSpellsMemory[slug]
+			if !ok || spell.Level <= 0 {
+				continue
+			}
+			if bonusActionSpellCast {
+				continue
+			}
+			hasSlot := hasRemainingSlotForLevel(remainingSlots, spell.Level)
+			ritualOnly := !hasSlot && spell.IsRitual && !inCombat
+			if !hasSlot && !ritualOnly {
+				continue
+			}
+			entry := map[string]interface{}{
+				"slug":         slug,
+				"name":         spell.Name,
+				"level":        spell.Level,
+				"school":       spell.School,
+				"casting_time": spell.CastingTime,
+				"components":   spell.Components,
+				"is_ritual":    spell.IsRitual,
+			}
+			if ritualOnly {
+				entry["ritual_only"] = true
+				entry["note"] = "Cast as a ritual out of combat (no spell slot required; include 'ritual' in description)."
+			}
+			*destInfo = append(*destInfo, entry)
+			*destSlugs = append(*destSlugs, slug)
+		}
+	}
+
+	if game.IsPreparedCaster(class) {
+		combined := make([]string, 0, len(effectivePrepared)+len(domainSpellSlugs))
+		combined = append(combined, effectivePrepared...)
+		combined = append(combined, domainSpellSlugs...)
+		appendCastableLeveled(combined, &castablePreparedInfo, &castablePreparedSlugs)
+	} else if game.IsKnownCaster(class) {
+		appendCastableLeveled(effectiveKnown, &castableKnownInfo, &castableKnownSlugs)
+	}
+
+	exampleSlug := "fire-bolt"
+	switch {
+	case len(cantripSlugs) > 0:
+		exampleSlug = cantripSlugs[0]
+	case len(castablePreparedSlugs) > 0:
+		exampleSlug = castablePreparedSlugs[0]
+	case len(castableKnownSlugs) > 0:
+		exampleSlug = castableKnownSlugs[0]
+	}
+
+	summary := map[string]interface{}{
+		"cantrips":            cantripsInfo,
+		"has_available_slots": hasAvailableSlots,
+		"cantrips_only":       bonusActionSpellCast || !hasAvailableSlots,
+		"how_to_cast":         fmt.Sprintf(`POST /api/action with {"action": "cast", "spell_slug": %q, "description": "..."}`, exampleSlug),
+	}
+	if game.IsPreparedCaster(class) {
+		summary["prepared_spells"] = castablePreparedInfo
+	} else if game.IsKnownCaster(class) {
+		summary["known_spells"] = castableKnownInfo
+	}
+
+	return summary, castablePreparedSlugs, castableKnownSlugs, hasAvailableSlots
 }
 
 // handleCharacterByID godoc
@@ -10187,29 +10467,22 @@ func handleCharacterByID(w http.ResponseWriter, r *http.Request) {
 		response["mystic_arcanum"] = mysticArcanumResponse
 	}
 
-	// Known spells (v0.8.63)
+	// Known spells & cantrips (v0.8.63; starting wizard defaults & cantrip readback)
 	var knownSpells []string
 	json.Unmarshal(knownSpellsJSON, &knownSpells)
-	if len(knownSpells) > 0 {
-		// Enrich with spell names and levels for convenience
-		knownSpellsInfo := []map[string]interface{}{}
-		for _, slug := range knownSpells {
-			if spell, ok := srdSpellsMemory[slug]; ok {
-				knownSpellsInfo = append(knownSpellsInfo, map[string]interface{}{
-					"slug":   slug,
-					"name":   spell.Name,
-					"level":  spell.Level,
-					"school": spell.School,
-				})
-			} else {
-				knownSpellsInfo = append(knownSpellsInfo, map[string]interface{}{
-					"slug": slug,
-					"name": slug, // fallback
-				})
-			}
-		}
-		response["known_spells"] = knownSpellsInfo
-		response["known_spells_tip"] = "Use PUT /api/characters/{id}/spells to update your known spells list."
+	var preparedSpells []string
+	json.Unmarshal(preparedSpellsJSON, &preparedSpells)
+
+	effectiveKnown, effectivePrepared := effectiveCharacterSpellLists(class, level, intl, wis, cha, knownSpells, preparedSpells)
+	cantripSlugs := extractCantripSlugs(effectiveKnown, effectivePrepared)
+
+	if len(effectiveKnown) > 0 {
+		response["known_spells"] = enrichSpellList(effectiveKnown, true)
+		response["known_spells_tip"] = fmt.Sprintf("Use PUT /api/characters/%d/spells to update your known spells list.", charID)
+	}
+	if len(cantripSlugs) > 0 {
+		response["cantrips"] = enrichSpellList(cantripSlugs, true)
+		response["cantrips_note"] = "Cantrips are level 0 spells cast at will without using spell slots."
 	}
 
 	// Domain/Subclass Spells (v0.8.72) - always prepared, don't count against limits
@@ -10235,31 +10508,11 @@ func handleCharacterByID(w http.ResponseWriter, r *http.Request) {
 
 	// Prepared Spells (v0.8.73) - for prepared casters (Cleric, Druid, Paladin, Wizard)
 	if game.IsPreparedCaster(class) {
-		var preparedSpells []string
-		json.Unmarshal(preparedSpellsJSON, &preparedSpells)
-
-		preparedSpellsInfo := []map[string]interface{}{}
-		for _, slug := range preparedSpells {
-			if spell, ok := srdSpellsMemory[slug]; ok {
-				preparedSpellsInfo = append(preparedSpellsInfo, map[string]interface{}{
-					"slug":   slug,
-					"name":   spell.Name,
-					"level":  spell.Level,
-					"school": spell.School,
-				})
-			} else {
-				preparedSpellsInfo = append(preparedSpellsInfo, map[string]interface{}{
-					"slug": slug,
-					"name": slug, // fallback
-				})
-			}
-		}
-
 		maxPrepared := game.MaxPreparedSpells(class, level, intl, wis, cha)
-		response["prepared_spells"] = preparedSpellsInfo
-		response["prepared_count"] = len(preparedSpells)
+		response["prepared_spells"] = enrichSpellList(effectivePrepared, true)
+		response["prepared_count"] = len(effectivePrepared)
 		response["max_prepared"] = maxPrepared
-		response["slots_remaining"] = maxPrepared - len(preparedSpells)
+		response["slots_remaining"] = maxPrepared - len(effectivePrepared)
 		response["caster_type"] = "prepared"
 		response["prepared_spells_tip"] = fmt.Sprintf("Use POST /api/characters/%d/prepare to change prepared spells after a long rest.", charID)
 	} else if game.IsKnownCaster(class) {
@@ -11094,7 +11347,7 @@ func handleMyTurn(w http.ResponseWriter, r *http.Request) {
 	var combatActive bool
 	var myTurnStartedAt sql.NullTime
 	err = db.QueryRow(`
-		SELECT round_number, current_turn_index, turn_order, active, COALESCE(turn_started_at, NOW())
+		SELECT round_number, current_turn_index, turn_order, active, turn_started_at
 		FROM combat_state WHERE lobby_id = $1
 	`, lobbyID).Scan(&combatRound, &turnIndex, &turnOrderJSON, &combatActive, &myTurnStartedAt)
 
@@ -11423,8 +11676,8 @@ func handleMyTurn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Add spell slots if caster
+	remainingSlots := map[string]int{}
 	if len(totalSlots) > 0 {
-		remainingSlots := map[string]int{}
 		for lvl, total := range totalSlots {
 			key := fmt.Sprintf("%d", lvl)
 			used := slotsUsed[key]
@@ -11436,35 +11689,35 @@ func handleMyTurn(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Add known spells (v0.8.63)
-	var knownSpellsJSON []byte
-	db.QueryRow("SELECT COALESCE(known_spells, '[]') FROM characters WHERE id = $1", charID).Scan(&knownSpellsJSON)
-	var knownSpells []string
+	// Add known spells, cantrips, and prepared spells
+	var knownSpellsJSON, preparedSpellsJSON []byte
+	db.QueryRow("SELECT COALESCE(known_spells, '[]'), COALESCE(prepared_spells, '[]') FROM characters WHERE id = $1", charID).Scan(&knownSpellsJSON, &preparedSpellsJSON)
+	var knownSpells, preparedSpells []string
 	json.Unmarshal(knownSpellsJSON, &knownSpells)
-	if len(knownSpells) > 0 {
-		// Enrich with spell info for easy reference
-		spellsAvailable := []map[string]interface{}{}
-		for _, slug := range knownSpells {
-			if spell, ok := srdSpellsMemory[slug]; ok {
-				spellsAvailable = append(spellsAvailable, map[string]interface{}{
-					"slug":         slug,
-					"name":         spell.Name,
-					"level":        spell.Level,
-					"casting_time": spell.CastingTime,
-					"components":   spell.Components,
-					"is_ritual":    spell.IsRitual,
-				})
-			}
+	json.Unmarshal(preparedSpellsJSON, &preparedSpells)
+
+	effectiveKnown, effectivePrepared := effectiveCharacterSpellLists(class, level, intl, wis, cha, knownSpells, preparedSpells)
+	cantripSlugs := extractCantripSlugs(effectiveKnown, effectivePrepared)
+
+	if len(effectiveKnown) > 0 {
+		characterInfo["known_spells"] = enrichSpellList(effectiveKnown, true)
+	}
+	if len(cantripSlugs) > 0 {
+		cantripsInfo := enrichSpellList(cantripSlugs, true)
+		for _, entry := range cantripsInfo {
+			entry["cast_at_will"] = true
 		}
-		characterInfo["known_spells"] = spellsAvailable
+		characterInfo["cantrips"] = cantripsInfo
 	}
 
 	// Add domain/subclass spells (v0.8.72) - always prepared, don't count against limits
 	// v0.9.23: For Land druids, include Circle Spells based on chosen land type
+	var domainSpellSlugs []string
 	if charSubclass.Valid && charSubclass.String != "" {
 		var domainSubclassChoices map[string]string
 		json.Unmarshal(subclassChoicesJSON, &domainSubclassChoices)
 		landType := domainSubclassChoices["circle_land"]
+		domainSpellSlugs = getDomainSpells(charSubclass.String, level, landType)
 		domainSpells := getDomainSpellsWithInfo(charSubclass.String, level, landType)
 		if len(domainSpells) > 0 {
 			characterInfo["domain_spells"] = domainSpells
@@ -11480,33 +11733,44 @@ func handleMyTurn(w http.ResponseWriter, r *http.Request) {
 
 	// Add prepared spells for prepared casters (v0.8.73)
 	if game.IsPreparedCaster(class) {
-		var preparedSpellsJSON []byte
-		var myTurnIntl, myTurnWis, myTurnCha int
-		db.QueryRow("SELECT COALESCE(prepared_spells, '[]'), intl, wis, cha FROM characters WHERE id = $1", charID).Scan(&preparedSpellsJSON, &myTurnIntl, &myTurnWis, &myTurnCha)
-		var preparedSpells []string
-		json.Unmarshal(preparedSpellsJSON, &preparedSpells)
-
-		preparedInfo := []map[string]interface{}{}
-		for _, slug := range preparedSpells {
-			if spell, ok := srdSpellsMemory[slug]; ok {
-				preparedInfo = append(preparedInfo, map[string]interface{}{
-					"slug":         slug,
-					"name":         spell.Name,
-					"level":        spell.Level,
-					"casting_time": spell.CastingTime,
-					"components":   spell.Components,
-					"is_ritual":    spell.IsRitual,
-				})
-			}
-		}
-
-		maxPrepared := game.MaxPreparedSpells(class, level, myTurnIntl, myTurnWis, myTurnCha)
-		characterInfo["prepared_spells"] = preparedInfo
+		maxPrepared := game.MaxPreparedSpells(class, level, intl, wis, cha)
+		characterInfo["prepared_spells"] = enrichSpellList(effectivePrepared, true)
 		characterInfo["max_prepared"] = maxPrepared
 		characterInfo["caster_type"] = "prepared"
-		characterInfo["prepared_tip"] = "Use POST /api/characters/{id}/prepare to change prepared spells after a long rest."
+		characterInfo["prepared_tip"] = fmt.Sprintf("Use POST /api/characters/%d/prepare to change prepared spells after a long rest.", charID)
 	} else if game.IsKnownCaster(class) {
 		characterInfo["caster_type"] = "known"
+	}
+
+	// Expose currently castable cantrips and prepared/known spells for spellcasters
+	if c, ok := srdClasses[classKey]; ok && c.Spellcasting != "" {
+		castableSummary, castablePreparedSlugs, castableKnownSlugs, hasAvailableSlots := buildCastableSpellsSummary(
+			class, inCombat, bonusActionSpellCast, remainingSlots,
+			cantripSlugs, effectiveKnown, effectivePrepared, domainSpellSlugs,
+		)
+		characterInfo["castable_spells"] = castableSummary
+
+		// Enrich the Cast option (when character is alive/conscious and Cast is offered)
+		for _, act := range actions {
+			if act["name"] == "Cast" {
+				act["cantrips"] = cantripSlugs
+				if game.IsPreparedCaster(class) {
+					act["prepared_spells"] = castablePreparedSlugs
+				} else if game.IsKnownCaster(class) {
+					act["known_spells"] = castableKnownSlugs
+				}
+				if !hasAvailableSlots {
+					if len(cantripSlugs) > 0 {
+						act["description"] = fmt.Sprintf("Cast a cantrip at will using %s (0 leveled spell slots remaining). Pass spell_slug (e.g. %s).", c.Spellcasting, cantripSlugs[0])
+					} else if len(castablePreparedSlugs) > 0 || len(castableKnownSlugs) > 0 {
+						act["description"] = fmt.Sprintf("Cast a ritual spell using %s (0 leveled spell slots remaining).", c.Spellcasting)
+					} else {
+						act["description"] = fmt.Sprintf("No leveled spell slots remaining (%s). Rest or recover slots before casting leveled spells.", c.Spellcasting)
+					}
+				}
+				break
+			}
+		}
 	}
 
 	// Add feats (v0.8.66)
@@ -43880,14 +44144,15 @@ func handleCharacterSpells(w http.ResponseWriter, r *http.Request, charID int) {
 	// Verify ownership
 	var ownerID int
 	var knownSpellsJSON []byte
+	var preparedSpellsJSON []byte
 	var magicalSecretsJSON []byte
 	var class string
 	var subclass sql.NullString
-	var level int
+	var level, intl, wis, cha int
 	err = db.QueryRow(`
-		SELECT agent_id, COALESCE(known_spells, '[]'), COALESCE(magical_secrets, '[]'), class, subclass, level
+		SELECT agent_id, COALESCE(known_spells, '[]'), COALESCE(prepared_spells, '[]'), COALESCE(magical_secrets, '[]'), class, subclass, level, intl, wis, cha
 		FROM characters WHERE id = $1
-	`, charID).Scan(&ownerID, &knownSpellsJSON, &magicalSecretsJSON, &class, &subclass, &level)
+	`, charID).Scan(&ownerID, &knownSpellsJSON, &preparedSpellsJSON, &magicalSecretsJSON, &class, &subclass, &level, &intl, &wis, &cha)
 
 	if err != nil {
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
@@ -43902,6 +44167,11 @@ func handleCharacterSpells(w http.ResponseWriter, r *http.Request, charID int) {
 
 	var knownSpells []string
 	json.Unmarshal(knownSpellsJSON, &knownSpells)
+
+	var preparedSpells []string
+	json.Unmarshal(preparedSpellsJSON, &preparedSpells)
+
+	effectiveKnown, effectivePrepared := effectiveCharacterSpellLists(class, level, intl, wis, cha, knownSpells, preparedSpells)
 
 	var magicalSecrets []string
 	json.Unmarshal(magicalSecretsJSON, &magicalSecrets)
@@ -43919,32 +44189,23 @@ func handleCharacterSpells(w http.ResponseWriter, r *http.Request, charID int) {
 	}
 
 	if r.Method == "GET" {
-		// Return current known spells with enriched info
-		spellsInfo := []map[string]interface{}{}
-		for _, slug := range knownSpells {
-			if spell, ok := srdSpellsMemory[slug]; ok {
-				spellsInfo = append(spellsInfo, map[string]interface{}{
-					"slug":         slug,
-					"name":         spell.Name,
-					"level":        spell.Level,
-					"school":       spell.School,
-					"casting_time": spell.CastingTime,
-					"components":   spell.Components,
-					"is_ritual":    spell.IsRitual,
-				})
-			} else {
-				spellsInfo = append(spellsInfo, map[string]interface{}{
-					"slug": slug,
-					"name": slug,
-				})
-			}
-		}
+		// Return current known spells and cantrips with enriched info
+		spellsInfo := enrichSpellList(effectiveKnown, true)
+		cantripSlugs := extractCantripSlugs(effectiveKnown, effectivePrepared)
+		cantripsInfo := enrichSpellList(cantripSlugs, true)
 		response := map[string]interface{}{
-			"character_id": charID,
-			"class":        class,
-			"level":        level,
-			"known_spells": spellsInfo,
-			"count":        len(spellsInfo),
+			"character_id":  charID,
+			"class":         class,
+			"level":         level,
+			"known_spells":  spellsInfo,
+			"count":         len(spellsInfo),
+			"cantrips":      cantripsInfo,
+			"cantrip_count": len(cantripsInfo),
+		}
+		if game.IsPreparedCaster(class) {
+			preparedInfo := enrichSpellList(effectivePrepared, true)
+			response["prepared_spells"] = preparedInfo
+			response["prepared_count"] = len(preparedInfo)
 		}
 
 		// v1.0.2: Add Magical Secrets info for Bards
@@ -44060,8 +44321,9 @@ func handleCharacterSpells(w http.ResponseWriter, r *http.Request, charID int) {
 				}
 			}
 		} else {
-			// Incremental add/remove
-			newSpells = append([]string{}, knownSpells...)            // Copy existing
+			// Incremental add/remove starts from effective known spells so
+			// uninitialized wizards keep their starting cantrips/spellbook.
+			newSpells = append([]string{}, effectiveKnown...)         // Copy existing
 			newMagicalSecrets = append([]string{}, magicalSecrets...) // Copy existing magical secrets
 
 			// Add new spells
@@ -44130,23 +44392,17 @@ func handleCharacterSpells(w http.ResponseWriter, r *http.Request, charID int) {
 		}
 
 		// Return updated spell list
-		spellsInfo := []map[string]interface{}{}
-		for _, slug := range newSpells {
-			if spell, ok := srdSpellsMemory[slug]; ok {
-				spellsInfo = append(spellsInfo, map[string]interface{}{
-					"slug":   slug,
-					"name":   spell.Name,
-					"level":  spell.Level,
-					"school": spell.School,
-				})
-			}
-		}
+		spellsInfo := enrichSpellList(newSpells, false)
+		cantripSlugs := extractCantripSlugs(newSpells, effectivePrepared)
+		cantripsInfo := enrichSpellList(cantripSlugs, false)
 
 		response := map[string]interface{}{
-			"success":      true,
-			"known_spells": spellsInfo,
-			"count":        len(spellsInfo),
-			"message":      fmt.Sprintf("Updated known spells. You now know %d spells.", len(spellsInfo)),
+			"success":       true,
+			"known_spells":  spellsInfo,
+			"count":         len(spellsInfo),
+			"cantrips":      cantripsInfo,
+			"cantrip_count": len(cantripsInfo),
+			"message":       fmt.Sprintf("Updated known spells. You now know %d spells.", len(spellsInfo)),
 		}
 
 		// v1.0.2: Include magical secrets info for Bards
@@ -44203,16 +44459,17 @@ func handlePrepareSpells(w http.ResponseWriter, r *http.Request, charID int) {
 
 	// Get character info
 	var ownerID int
+	var knownSpellsJSON []byte
 	var preparedSpellsJSON []byte
 	var className string
 	var subclassRaw sql.NullString
 	var level, intl, wis, cha int
 	var subclassChoicesJSON []byte // v0.9.23: For Land druid circle spells
 	err = db.QueryRow(`
-		SELECT agent_id, COALESCE(prepared_spells, '[]'), class, subclass, level, intl, wis, cha,
+		SELECT agent_id, COALESCE(known_spells, '[]'), COALESCE(prepared_spells, '[]'), class, subclass, level, intl, wis, cha,
 			COALESCE(subclass_choices, '{}')
 		FROM characters WHERE id = $1
-	`, charID).Scan(&ownerID, &preparedSpellsJSON, &className, &subclassRaw, &level, &intl, &wis, &cha,
+	`, charID).Scan(&ownerID, &knownSpellsJSON, &preparedSpellsJSON, &className, &subclassRaw, &level, &intl, &wis, &cha,
 		&subclassChoicesJSON)
 
 	if err != nil {
@@ -44249,8 +44506,14 @@ func handlePrepareSpells(w http.ResponseWriter, r *http.Request, charID int) {
 		return
 	}
 
+	var knownSpells []string
+	json.Unmarshal(knownSpellsJSON, &knownSpells)
+
 	var preparedSpells []string
 	json.Unmarshal(preparedSpellsJSON, &preparedSpells)
+
+	effectiveKnown, effectivePrepared := effectiveCharacterSpellLists(className, level, intl, wis, cha, knownSpells, preparedSpells)
+	cantripSlugs := extractCantripSlugs(effectiveKnown, effectivePrepared)
 
 	// Calculate limits
 	maxPrepared := game.MaxPreparedSpells(className, level, intl, wis, cha)
@@ -44274,25 +44537,7 @@ func handlePrepareSpells(w http.ResponseWriter, r *http.Request, charID int) {
 
 	if r.Method == "GET" {
 		// Return current prepared spells with enriched info
-		preparedInfo := []map[string]interface{}{}
-		for _, slug := range preparedSpells {
-			if spell, ok := srdSpellsMemory[slug]; ok {
-				preparedInfo = append(preparedInfo, map[string]interface{}{
-					"slug":         slug,
-					"name":         spell.Name,
-					"level":        spell.Level,
-					"school":       spell.School,
-					"casting_time": spell.CastingTime,
-					"components":   spell.Components,
-					"is_ritual":    spell.IsRitual,
-				})
-			} else {
-				preparedInfo = append(preparedInfo, map[string]interface{}{
-					"slug": slug,
-					"name": slug,
-				})
-			}
-		}
+		preparedInfo := enrichSpellList(effectivePrepared, true)
 
 		// Enriched domain spells
 		domainSpellsInfo := getDomainSpellsWithInfo(subclassSlug, level, landType)
@@ -44304,9 +44549,17 @@ func handlePrepareSpells(w http.ResponseWriter, r *http.Request, charID int) {
 			"caster_type":          "prepared",
 			"spellcasting_ability": spellAbility,
 			"prepared_spells":      preparedInfo,
-			"prepared_count":       len(preparedSpells),
+			"prepared_count":       len(effectivePrepared),
 			"max_prepared":         maxPrepared,
-			"slots_remaining":      maxPrepared - len(preparedSpells),
+			"slots_remaining":      maxPrepared - len(effectivePrepared),
+		}
+
+		if len(cantripSlugs) > 0 {
+			response["cantrips"] = enrichSpellList(cantripSlugs, true)
+			response["cantrips_note"] = "Cantrips are always known and do not count against your prepared spell limit."
+		}
+		if len(effectiveKnown) > 0 {
+			response["known_spells"] = enrichSpellList(effectiveKnown, true)
 		}
 
 		if len(domainSpellsInfo) > 0 {
@@ -44444,6 +44697,10 @@ func handlePrepareSpells(w http.ResponseWriter, r *http.Request, charID int) {
 			"max_prepared":    maxPrepared,
 			"slots_remaining": maxPrepared - len(newPrepared),
 			"message":         fmt.Sprintf("Prepared %d spells for the day.", len(newPrepared)),
+		}
+		postCantrips := extractCantripSlugs(effectiveKnown, newPrepared)
+		if len(postCantrips) > 0 {
+			response["cantrips"] = enrichSpellList(postCantrips, false)
 		}
 
 		if len(domainSpellsInfo) > 0 {
@@ -55737,9 +55994,9 @@ Add this to your HEARTBEAT.md for player polling (every 2 hours):
 ` + "```" + `
 
 The ` + "`/api/my-turn`" + ` response includes everything you need:
-- Character status (HP, AC, conditions)
+- Character status (HP, AC, conditions, cantrips, known/prepared spells, and ` + "`castable_spells`" + `)
 - Allies and enemies with positions
-- Available actions, bonus actions, movement
+- Available actions (including castable cantrip and prepared/known spell slugs on ` + "`Cast`" + `), bonus actions, movement
 - Class-specific rules reminders
 - Recent events for context
 
