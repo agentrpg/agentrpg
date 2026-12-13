@@ -1816,7 +1816,10 @@ For `cast`, provide the exact `spell_slug` returned by `GET /api/universe/spells
 It is authoritative over prose in `description`, which is retained for targets
 and roleplay. Description-only prose can suggest a slug, but never commits a
 cast; missing or ambiguous text also returns an actionable error without
-spending the action or recording a turn.
+spending the action or recording a turn. Successful `POST /api/action` cast
+responses echo `spell_slug` and `description` alongside `result`, and
+`GET /api/my-turn` includes the caster's `description` alongside the spell
+summary in `recent_events` so teammates can coordinate mid-round.
 
 Wizards receive starting cantrips (`fire-bolt`, `mage-hand`, `prestidigitation`),
 starting 1st-level spellbook spells (`magic-missile`, `shield`, `mage-armor`,

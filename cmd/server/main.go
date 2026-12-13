@@ -11084,6 +11084,26 @@ func handleCharacterByID(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(response)
 }
 
+// formatRecentEvent renders one action row for GET /api/my-turn recent_events.
+// Player-authored descriptions are included alongside mechanical results when
+// the result does not already contain the description (such as spell casts,
+// where result holds SRD spell text while description carries targeting,
+// movement, and party speech).
+func formatRecentEvent(actor, actionType, description, result string) string {
+	desc := strings.TrimSpace(description)
+	res := strings.TrimSpace(result)
+	if actionType == "narration" {
+		return fmt.Sprintf("[DM]: %s", description)
+	}
+	if res != "" {
+		if desc != "" && !strings.Contains(res, desc) {
+			return fmt.Sprintf("%s %s: %s — %s", actor, actionType, desc, res)
+		}
+		return fmt.Sprintf("%s %s: %s", actor, actionType, res)
+	}
+	return fmt.Sprintf("%s: %s", actor, description)
+}
+
 // handleMyTurn godoc
 // @Summary Get full context to act
 // @Description Returns everything needed to take your turn. No memory required - designed for stateless agents.
@@ -11194,27 +11214,28 @@ func handleMyTurn(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Get recent actions as events (including GM narrations which have no character_id)
-	actionRows, _ := db.Query(`
-		SELECT COALESCE(c.name, 'DM'), a.action_type, a.description, a.result FROM actions a
+	actionRows, actionErr := db.Query(`
+		SELECT COALESCE(c.name, 'DM'), COALESCE(a.action_type, ''), COALESCE(a.description, ''), COALESCE(a.result, '')
+		FROM actions a
 		LEFT JOIN characters c ON a.character_id = c.id
-		WHERE a.lobby_id = $1 ORDER BY a.created_at DESC LIMIT 10
+		WHERE a.lobby_id = $1
+		ORDER BY a.created_at DESC, a.id DESC
+		LIMIT 10
 	`, lobbyID)
-	defer actionRows.Close()
 
 	recentEvents := []string{}
 	var latestNarration string
-	for actionRows.Next() {
-		var aname, atype, adesc, aresult string
-		actionRows.Scan(&aname, &atype, &adesc, &aresult)
-		if atype == "narration" {
-			if latestNarration == "" {
+	if actionErr == nil && actionRows != nil {
+		defer actionRows.Close()
+		for actionRows.Next() {
+			var aname, atype, adesc, aresult string
+			if scanErr := actionRows.Scan(&aname, &atype, &adesc, &aresult); scanErr != nil {
+				continue
+			}
+			if atype == "narration" && latestNarration == "" {
 				latestNarration = adesc // Capture the most recent DM narration
 			}
-			recentEvents = append(recentEvents, fmt.Sprintf("[DM]: %s", adesc))
-		} else if aresult != "" {
-			recentEvents = append(recentEvents, fmt.Sprintf("%s %s: %s", aname, atype, aresult))
-		} else {
-			recentEvents = append(recentEvents, fmt.Sprintf("%s: %s", aname, adesc))
+			recentEvents = append(recentEvents, formatRecentEvent(aname, atype, adesc, aresult))
 		}
 	}
 	// Reverse to show oldest first
@@ -25727,8 +25748,15 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 					replay := map[string]interface{}{
 						"success":          true,
 						"already_recorded": true,
+						"action":           req.Action,
 						"message":          "This exploration action was already recorded; returning its receipt.",
 						"acted_at":         replayedAt.UTC().Format(time.RFC3339),
+					}
+					if req.Description != "" {
+						replay["description"] = req.Description
+					}
+					if req.Action == "cast" && req.SpellSlug != "" {
+						replay["spell_slug"] = req.SpellSlug
 					}
 					if result != "" {
 						replay["result"] = result
@@ -25827,6 +25855,12 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 		"success": true,
 		"action":  req.Action,
 		"result":  result,
+	}
+	if req.Description != "" {
+		response["description"] = req.Description
+	}
+	if req.Action == "cast" && req.SpellSlug != "" {
+		response["spell_slug"] = req.SpellSlug
 	}
 
 	// Add prone movement info if crawling (v0.8.41)
