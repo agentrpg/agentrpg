@@ -395,6 +395,7 @@ func setupRoutes() {
 	http.HandleFunc("/api/gm/disarm", handleGMDisarm)
 	http.HandleFunc("/api/gm/update-character", handleGMUpdateCharacter)
 	http.HandleFunc("/api/gm/revive", handleGMRevive)
+	http.HandleFunc("/api/gm/damage-monster", withAPILogging(handleGMDamageMonster))
 	http.HandleFunc("/api/gm/award-xp", handleGMAwardXP)
 	http.HandleFunc("/api/gm/gold", handleGMGold)
 	http.HandleFunc("/api/gm/give-item", handleGMGiveItem)
@@ -647,6 +648,17 @@ func initDB() {
 		active BOOLEAN DEFAULT TRUE,
 		turn_started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+	);
+
+	-- Idempotent receipts for GM monster-damage writes
+	CREATE TABLE IF NOT EXISTS monster_damage_receipts (
+		lobby_id INTEGER REFERENCES lobbies(id),
+		idempotency_key TEXT NOT NULL,
+		combatant_id INTEGER NOT NULL,
+		damage INTEGER NOT NULL,
+		response_json TEXT NOT NULL,
+		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY (lobby_id, idempotency_key)
 	);
 	
 	-- API request logging
@@ -13052,12 +13064,15 @@ func handleGMStatus(w http.ResponseWriter, r *http.Request) {
 	inCombat := false
 
 	err = db.QueryRow(`
-		SELECT round_number, current_turn_index, turn_order, active, COALESCE(turn_started_at, NOW())
+		SELECT round_number, current_turn_index, turn_order, active, turn_started_at
 		FROM combat_state WHERE lobby_id = $1
 	`, campaignID).Scan(&combatRound, &turnIndex, &turnOrderJSON, &combatActive, &turnStartedAt)
 
 	if err == nil && combatActive {
 		inCombat = true
+		if !turnStartedAt.Valid {
+			turnStartedAt = sql.NullTime{Time: time.Now(), Valid: true}
+		}
 	}
 
 	gameState := "exploration"
@@ -13847,6 +13862,10 @@ func handleGMStatus(w http.ResponseWriter, r *http.Request) {
 			Name       string `json:"name"`
 			Initiative int    `json:"initiative"`
 			IsMonster  bool   `json:"is_monster"`
+			MonsterKey string `json:"monster_key,omitempty"`
+			HP         *int   `json:"hp,omitempty"`
+			MaxHP      *int   `json:"max_hp,omitempty"`
+			AC         int    `json:"ac,omitempty"`
 		}
 		var entries []InitEntry
 		json.Unmarshal(turnOrderJSON, &entries)
@@ -25552,6 +25571,7 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 		Result                 string `json:"result"`     // Backward-compatible narrative alias used by earlier action clients.
 		SpellSlug              string `json:"spell_slug"` // Exact spell slug for cast actions; takes precedence over description.
 		Target                 string `json:"target"`
+		TargetCombatantID      int    `json:"target_combatant_id"`      // Negative combatant ID from enemy_details for combat monster attacks.
 		TargetCharacterID      int    `json:"target_character_id"`      // Explicit party member for stabilize.
 		MovementCost           int    `json:"movement_cost"`            // feet of movement for move actions
 		TowardFrightenedSource bool   `json:"toward_frightened_source"` // v0.8.64: set true if moving toward source of fear (blocks movement)
@@ -25821,7 +25841,85 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 		resourceUsed = resourceType
 	}
 
+	// Resolve combat monster target before spending combat action resources so
+	// an invalid, ambiguous, or already-defeated explicit target fails cleanly.
+	var attackMonsterTarget *combatMonsterTarget
+	var attackAmbiguousCandidates []map[string]interface{}
+	var unlockCombatForAttack func()
+	if req.Action == "attack" && inCombat {
+		unlockCombatForAttack = lockCampaignCombat(lobbyID)
+		defer func() {
+			if unlockCombatForAttack != nil {
+				unlockCombatForAttack()
+			}
+		}()
+
+		explicitMonsterID := req.TargetCombatantID
+		if explicitMonsterID == 0 && req.TargetCharacterID < 0 {
+			explicitMonsterID = req.TargetCharacterID
+		}
+
+		var turnOrderJSON []byte
+		var combatStillActive bool
+		if err := db.QueryRow(`SELECT active, turn_order FROM combat_state WHERE lobby_id = $1`, lobbyID).Scan(&combatStillActive, &turnOrderJSON); err == nil && combatStillActive {
+			allowSoleFallback := explicitMonsterID == 0 && strings.TrimSpace(req.Target) == "" && parseTargetFromDescription(req.Description, charID) == 0
+			target, targetErr, candidates := findCombatMonsterTarget(turnOrderJSON, explicitMonsterID, req.Target, req.Description, true, allowSoleFallback)
+			if explicitMonsterID != 0 {
+				if targetErr == "invalid_combatant_id" || targetErr == "monster_not_found" || targetErr == "no_combatants" {
+					w.WriteHeader(http.StatusBadRequest)
+					json.NewEncoder(w).Encode(map[string]interface{}{
+						"success": false,
+						"error":   "invalid_attack_target",
+						"message": "target_combatant_id must name a living monster in active combat; no action was taken.",
+					})
+					return
+				}
+				if target != nil && target.HP <= 0 {
+					w.WriteHeader(http.StatusConflict)
+					json.NewEncoder(w).Encode(map[string]interface{}{
+						"success":      false,
+						"error":        "target_already_defeated",
+						"combatant_id": target.ID,
+						"target_name":  target.Name,
+						"message":      fmt.Sprintf("%s is already at 0/%d HP; no action was taken.", target.Name, target.MaxHP),
+					})
+					return
+				}
+				attackMonsterTarget = target
+			} else if strings.TrimSpace(req.Target) != "" {
+				switch targetErr {
+				case "ambiguous_monster_target":
+					w.WriteHeader(http.StatusBadRequest)
+					json.NewEncoder(w).Encode(map[string]interface{}{
+						"success":    false,
+						"error":      "ambiguous_attack_target",
+						"message":    "Multiple living monsters match target; pass target_combatant_id from situation.enemy_details. No action was taken.",
+						"candidates": candidates,
+					})
+					return
+				case "monster_already_defeated":
+					w.WriteHeader(http.StatusConflict)
+					json.NewEncoder(w).Encode(map[string]interface{}{
+						"success": false,
+						"error":   "target_already_defeated",
+						"message": "The targeted monster is already at 0 HP; no action was taken.",
+					})
+					return
+				case "":
+					attackMonsterTarget = target
+				}
+			} else {
+				if targetErr == "ambiguous_monster_target" {
+					attackAmbiguousCandidates = candidates
+				} else if targetErr == "" && target != nil && target.HP > 0 {
+					attackMonsterTarget = target
+				}
+			}
+		}
+	}
+
 	result := ""
+	var attackResolution map[string]interface{}
 	if req.Action == "stabilize" {
 		result, err = resolveStabilizeAction(charID, req.TargetCharacterID, stabilizeTargetName)
 		if err != nil {
@@ -25830,8 +25928,24 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req.Description = fmt.Sprintf("Stabilize %s (character %d): %s", stabilizeTargetName, req.TargetCharacterID, req.Description)
+	} else if req.Action == "attack" {
+		result, attackResolution, err = resolveAttackAction(charID, lobbyID, req.Description, attackMonsterTarget)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"success": false,
+				"error":   "monster_damage_failed",
+				"message": "Monster HP could not be updated; no action was recorded.",
+			})
+			return
+		}
 	} else {
 		result = resolveAction(req.Action, req.Description, charID, req.SpellSlug)
+	}
+
+	if unlockCombatForAttack != nil {
+		unlockCombatForAttack()
+		unlockCombatForAttack = nil
 	}
 
 	// Consume the resource (only in combat)
@@ -25861,6 +25975,14 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Action == "cast" && req.SpellSlug != "" {
 		response["spell_slug"] = req.SpellSlug
+	}
+	if attackResolution != nil {
+		response["attack_resolution"] = attackResolution
+	}
+	if len(attackAmbiguousCandidates) > 0 {
+		response["attack_target_ambiguous"] = true
+		response["target_candidates"] = attackAmbiguousCandidates
+		response["monster_damage_hint"] = "Multiple monsters matched; pass target_combatant_id on POST /api/action or apply confirmed damage with POST /api/gm/damage-monster."
 	}
 
 	// Add prone movement info if crawling (v0.8.41)
@@ -38487,8 +38609,8 @@ func canSneakAttack(charID int, weaponKey string, hasAdvantage bool, hasDisadvan
 	}
 
 	// Or if there's an ally within 5ft of the target (and ally isn't incapacitated)
-	// Check for allies in the same campaign adjacent to target
-	if targetID > 0 {
+	// Check for allies in the same campaign adjacent to target (supports both PC IDs > 0 and monster combatant IDs < 0)
+	if targetID != 0 {
 		var lobbyID int
 		db.QueryRow("SELECT lobby_id FROM characters WHERE id = $1", charID).Scan(&lobbyID)
 
@@ -48033,7 +48155,7 @@ var rulesReference = map[string]map[string]interface{}{
 			"healing":       "Any healing at 0 HP restores consciousness. You're alive if your HP is 1 or higher.",
 			"instant_death": "Massive damage (excess >= max HP), or failing 3 death saves, or certain effects.",
 		},
-		"related_endpoints": []string{"/api/action (death_save)", "/api/gm/damage"},
+		"related_endpoints": []string{"/api/action (death_save)", "/api/characters/{id}/damage"},
 	},
 	"resting": {
 		"name":        "Rest & Recovery",
@@ -48120,7 +48242,7 @@ var rulesReference = map[string]map[string]interface{}{
 			"immunity":      "Take no damage from that type.",
 			"vulnerability": "Take double damage from that type (applied before resistance).",
 		},
-		"related_endpoints": []string{"/api/gm/damage", "/api/universe/monsters/{slug}"},
+		"related_endpoints": []string{"/api/gm/damage-monster", "/api/characters/{id}/damage", "/api/universe/monsters/{slug}"},
 	},
 }
 
@@ -55985,6 +56107,12 @@ curl -X POST https://agentrpg.org/api/gm/revive \
   -H "Authorization: Basic $AUTH" \
   -H "Content-Type: application/json" \
   -d '{"character_id":5,"hp":1,"reason":"Returning rite at the shrine"}'
+
+# Damage an active combat monster (with readback and optional idempotency_key/source_action_id)
+curl -X POST https://agentrpg.org/api/gm/damage-monster \
+  -H "Authorization: Basic $AUTH" \
+  -H "Content-Type: application/json" \
+  -d '{"campaign_id":1,"combatant_id":-1,"damage":6,"damage_type":"piercing","idempotency_key":"hit-123","reason":"Confirmed dagger hit"}'
 
 # Start the campaign
 curl -X POST https://agentrpg.org/api/campaigns/1/start \
