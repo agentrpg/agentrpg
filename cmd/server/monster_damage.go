@@ -420,7 +420,7 @@ func applyCombatMonsterDamageInDB(lobbyID int, combatantID int, finalDamage int)
 // monster), it checks attack roll vs AC, avoids spending hit-only resources on
 // a miss, applies monster resistances, and atomically updates monster HP in
 // combat_state.turn_order.
-func resolveAttackAction(charID int, lobbyID int, description string, monsterTarget *combatMonsterTarget) (string, map[string]interface{}, error) {
+func resolveAttackAction(charID int, lobbyID int, description string, monsterTarget *combatMonsterTarget, explicitWeapon string, targetName string) (string, map[string]interface{}, error) {
 	var str, dex, intl, wis, cha, level int
 	var class string
 	var subclass sql.NullString
@@ -438,12 +438,19 @@ func resolveAttackAction(charID int, lobbyID int, description string, monsterTar
 	// v0.9.89: Attacking ends Sanctuary/Tranquility protection on the attacker
 	removeSanctuaryOnOffensiveAction(charID)
 
-	// An explicitly named weapon wins. Otherwise honor the equipped main
-	// hand before falling back to an unarmed strike.
-	weaponKey := parseWeaponFromDescription(description)
-	if weaponKey == "" && equippedMainHand != "" {
-		weaponKey = parseWeaponFromDescription(equippedMainHand)
+	// Resolve weapon deterministically: explicit weapon parameter wins, then
+	// equipped/inventory weapons (preventing stray enemy weapon prose from
+	// hijacking an equipped weapon), then safe whole-word description matching,
+	// before falling back to an unarmed strike.
+	mainKey, offKey, invKeys := loadCharacterOwnedWeapons(charID, equippedMainHand)
+	targetNames := make([]string, 0, 2)
+	if strings.TrimSpace(targetName) != "" {
+		targetNames = append(targetNames, targetName)
 	}
+	if monsterTarget != nil && strings.TrimSpace(monsterTarget.Name) != "" {
+		targetNames = append(targetNames, monsterTarget.Name)
+	}
+	weaponKey := resolveAttackWeapon(explicitWeapon, description, targetNames, mainKey, offKey, invKeys)
 	weapon, hasWeapon := srdWeapons[weaponKey]
 
 	// Check ammunition for ranged weapons (v0.8.18)
@@ -725,6 +732,7 @@ func resolveAttackAction(charID int, lobbyID int, description string, monsterTar
 				"target_id":      monsterTarget.ID,
 				"target_name":    monsterTarget.Name,
 				"target_ac":      monsterAC,
+				"weapon":         weaponName,
 				"attack_roll":    totalAttack,
 				"natural_roll":   attackRoll,
 				"hit":            false,
@@ -747,6 +755,7 @@ func resolveAttackAction(charID int, lobbyID int, description string, monsterTar
 				"target_id":      monsterTarget.ID,
 				"target_name":    monsterTarget.Name,
 				"target_ac":      monsterAC,
+				"weapon":         weaponName,
 				"attack_roll":    totalAttack,
 				"natural_roll":   attackRoll,
 				"hit":            false,
@@ -1078,6 +1087,7 @@ func resolveAttackAction(charID int, lobbyID int, description string, monsterTar
 		"target_name":    outcome.TargetName,
 		"monster_key":    outcome.MonsterKey,
 		"target_ac":      monsterAC,
+		"weapon":         weaponName,
 		"attack_roll":    totalAttack,
 		"natural_roll":   attackRoll,
 		"hit":            true,

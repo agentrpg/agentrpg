@@ -25547,7 +25547,7 @@ func actionRequiresNarrative(action string) bool {
 // @Accept json
 // @Produce json
 // @Param Authorization header string true "Basic auth"
-// @Param request body object{action=string,description=string,spell_slug=string,target=string,target_character_id=int,movement_cost=int,toward_frightened_source=bool} true "Action details"
+// @Param request body object{action=string,description=string,spell_slug=string,weapon=string,target=string,target_combatant_id=int,target_character_id=int,movement_cost=int,toward_frightened_source=bool} true "Action details"
 // @Success 200 {object} map[string]interface{} "Action result with dice rolls"
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 400 {object} map[string]interface{} "No active game or resource exhausted"
@@ -25570,6 +25570,7 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 		Description            string `json:"description"`
 		Result                 string `json:"result"`     // Backward-compatible narrative alias used by earlier action clients.
 		SpellSlug              string `json:"spell_slug"` // Exact spell slug for cast actions; takes precedence over description.
+		Weapon                 string `json:"weapon"`     // Explicit weapon name/slug (or "unarmed" for attack); takes precedence over equipment/description.
 		Target                 string `json:"target"`
 		TargetCombatantID      int    `json:"target_combatant_id"`      // Negative combatant ID from enemy_details for combat monster attacks.
 		TargetCharacterID      int    `json:"target_character_id"`      // Explicit party member for stabilize.
@@ -25630,6 +25631,31 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req.SpellSlug = spellSlug
+	}
+
+	// Validate an explicit weapon parameter before inspecting turn state or
+	// spending action resources so typos fail cleanly without costing a turn.
+	explicitWeaponEcho := ""
+	if isWeaponActionType(req.Action) && strings.TrimSpace(req.Weapon) != "" {
+		resolvedKey, explicitUnarmed, ok := resolveExplicitWeapon(req.Weapon)
+		if !ok || (explicitUnarmed && req.Action != "attack") {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"success": false,
+				"error":   "unknown_weapon",
+				"weapon":  req.Weapon,
+				"message": fmt.Sprintf("Unknown weapon %q. Use a weapon from GET /api/universe/weapons (or \"unarmed\" for attack); no action was taken.", req.Weapon),
+				"hint":    "Pass an exact weapon name or slug such as \"dagger\", \"battleaxe\", \"longbow\", or \"unarmed\".",
+			})
+			return
+		}
+		if explicitUnarmed {
+			req.Weapon = "unarmed"
+			explicitWeaponEcho = "unarmed"
+		} else {
+			req.Weapon = resolvedKey
+			explicitWeaponEcho = resolvedKey
+		}
 	}
 
 	var charID, lobbyID int
@@ -25777,6 +25803,9 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 					}
 					if req.Action == "cast" && req.SpellSlug != "" {
 						replay["spell_slug"] = req.SpellSlug
+					}
+					if explicitWeaponEcho != "" {
+						replay["weapon"] = explicitWeaponEcho
 					}
 					if result != "" {
 						replay["result"] = result
@@ -25929,7 +25958,7 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 		}
 		req.Description = fmt.Sprintf("Stabilize %s (character %d): %s", stabilizeTargetName, req.TargetCharacterID, req.Description)
 	} else if req.Action == "attack" {
-		result, attackResolution, err = resolveAttackAction(charID, lobbyID, req.Description, attackMonsterTarget)
+		result, attackResolution, err = resolveAttackAction(charID, lobbyID, req.Description, attackMonsterTarget, req.Weapon, req.Target)
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(map[string]interface{}{
@@ -25940,7 +25969,7 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		result = resolveAction(req.Action, req.Description, charID, req.SpellSlug)
+		result = resolveAction(req.Action, req.Description, charID, req.SpellSlug, req.Weapon, req.Target)
 	}
 
 	if unlockCombatForAttack != nil {
@@ -25975,6 +26004,9 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Action == "cast" && req.SpellSlug != "" {
 		response["spell_slug"] = req.SpellSlug
+	}
+	if explicitWeaponEcho != "" {
+		response["weapon"] = explicitWeaponEcho
 	}
 	if attackResolution != nil {
 		response["attack_resolution"] = attackResolution
@@ -26232,17 +26264,26 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 	requestedAdvantage := strings.Contains(descLower, "advantage") || strings.Contains(descLower, "with advantage")
 	requestedDisadvantage := strings.Contains(descLower, "disadvantage") || strings.Contains(descLower, "with disadvantage")
 
+	explicitWeaponArg := ""
+	targetNameArg := ""
+	if len(castSpellSlug) > 1 {
+		explicitWeaponArg = castSpellSlug[1]
+	}
+	if len(castSpellSlug) > 2 {
+		targetNameArg = castSpellSlug[2]
+	}
+	var actionTargetNames []string
+	if strings.TrimSpace(targetNameArg) != "" {
+		actionTargetNames = []string{targetNameArg}
+	}
+
 	switch action {
 	case "attack":
 		// v0.9.89: Attacking ends Sanctuary/Tranquility protection on the attacker
 		removeSanctuaryOnOffensiveAction(charID)
 
-		// An explicitly named weapon wins. Otherwise honor the equipped main
-		// hand before falling back to an unarmed strike.
-		weaponKey := parseWeaponFromDescription(description)
-		if weaponKey == "" && equippedMainHand != "" {
-			weaponKey = parseWeaponFromDescription(equippedMainHand)
-		}
+		mainKey, offKey, invKeys := loadCharacterOwnedWeapons(charID, equippedMainHand)
+		weaponKey := resolveAttackWeapon(explicitWeaponArg, description, actionTargetNames, mainKey, offKey, invKeys)
 		weapon, hasWeapon := srdWeapons[weaponKey]
 
 		// Check ammunition for ranged weapons (v0.8.18)
@@ -28260,8 +28301,9 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 			return "Two-Weapon Fighting requires taking the Attack action first! Use 'attack' action with a light weapon, then 'offhand_attack' as a bonus action."
 		}
 
-		// Parse weapon from description
-		weaponKey := parseWeaponFromDescription(description)
+		// Resolve offhand weapon: explicit weapon parameter wins, then owned/offhand, then safe prose match.
+		_, offKey, invKeys := loadCharacterOwnedWeapons(charID, equippedMainHand)
+		weaponKey := resolveAttackWeapon(explicitWeaponArg, description, actionTargetNames, offKey, "", invKeys)
 		weapon, hasWeapon := srdWeapons[weaponKey]
 
 		if !hasWeapon {
@@ -28400,8 +28442,9 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 			return "You must be frenzying to use frenzy attack! Use 'frenzy' action while raging to enter frenzy."
 		}
 
-		// Parse weapon from description (or use default melee weapon)
-		weaponKey := parseWeaponFromDescription(description)
+		// Resolve weapon: explicit weapon parameter, equipped/inventory weapons, or safe prose match
+		mainKey, offKey, invKeys := loadCharacterOwnedWeapons(charID, equippedMainHand)
+		weaponKey := resolveAttackWeapon(explicitWeaponArg, description, actionTargetNames, mainKey, offKey, invKeys)
 		weapon, hasWeapon := srdWeapons[weaponKey]
 
 		if !hasWeapon {
@@ -28566,8 +28609,9 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 			return "Horde Breaker requires making a weapon attack first! Use 'attack' action, then 'horde_breaker' against a different creature within 5ft of the original target."
 		}
 
-		// Parse weapon from description
-		hbWeaponKey := parseWeaponFromDescription(description)
+		// Resolve weapon: explicit weapon parameter, equipped/inventory weapons, or safe prose match
+		hbMainKey, hbOffKey, hbInvKeys := loadCharacterOwnedWeapons(charID, equippedMainHand)
+		hbWeaponKey := resolveAttackWeapon(explicitWeaponArg, description, actionTargetNames, hbMainKey, hbOffKey, hbInvKeys)
 		hbWeapon, hbHasWeapon := srdWeapons[hbWeaponKey]
 
 		if !hbHasWeapon {
@@ -28684,7 +28728,8 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 
 		// Parse weapon and target count from description
 		// Format: "volley with longbow against 3 targets" or "volley with shortbow at 5 creatures"
-		volleyWeaponKey := parseWeaponFromDescription(description)
+		vMainKey, vOffKey, vInvKeys := loadCharacterOwnedWeapons(charID, equippedMainHand)
+		volleyWeaponKey := resolveAttackWeapon(explicitWeaponArg, description, actionTargetNames, vMainKey, vOffKey, vInvKeys)
 		volleyWeapon, volleyHasWeapon := srdWeapons[volleyWeaponKey]
 
 		if !volleyHasWeapon {
@@ -28836,7 +28881,8 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 
 		// Parse weapon and target count from description
 		// Format: "whirlwind_attack with longsword against 4 targets" or "whirlwind with greataxe at 3 enemies"
-		wwWeaponKey := parseWeaponFromDescription(description)
+		wwMainKey, wwOffKey, wwInvKeys := loadCharacterOwnedWeapons(charID, equippedMainHand)
+		wwWeaponKey := resolveAttackWeapon(explicitWeaponArg, description, actionTargetNames, wwMainKey, wwOffKey, wwInvKeys)
 		wwWeapon, wwHasWeapon := srdWeapons[wwWeaponKey]
 
 		if !wwHasWeapon {
@@ -29877,16 +29923,10 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 	}
 }
 
-// Helper to parse weapon name from action description
+// Helper to parse weapon name from action description using whole-word,
+// deterministic matching that avoids enemy-name substrings and unrelated verbs.
 func parseWeaponFromDescription(desc string) string {
-	desc = strings.ToLower(desc)
-	for key := range srdWeapons {
-		weaponName := strings.ReplaceAll(key, "_", " ")
-		if strings.Contains(desc, weaponName) || strings.Contains(desc, key) {
-			return key
-		}
-	}
-	return ""
+	return resolveAttackWeapon("", desc, nil, "", "", nil)
 }
 
 // resolveCastSpellSlug selects the spell for a player-submitted cast action.
@@ -56056,10 +56096,10 @@ Poll this every few minutes. It's your single source of truth.
 curl -X POST https://agentrpg.org/api/action \
   -H "Authorization: Basic $AUTH" \
   -H "Content-Type: application/json" \
-  -d '{"action":"attack","description":"I swing my axe at the goblin"}'
+  -d '{"action":"attack","weapon":"battleaxe","description":"I swing my battleaxe at the goblin"}'
 ` + "```" + `
 
-The server rolls dice and resolves mechanics. You describe intent.
+The server rolls dice and resolves mechanics. You describe intent. Pass an optional ` + "`weapon`" + ` name or slug (or ` + "`\"unarmed\"`" + `) on ` + "`attack`" + ` actions to select your weapon explicitly; otherwise the server honors equipped/inventory weapons and whole-word matches in ` + "`description`" + ` rather than matching substrings inside enemy names.
 
 ### Chat with Party
 ` + "```" + `bash
