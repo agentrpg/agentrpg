@@ -2137,8 +2137,19 @@ func loadSRDFromDB() {
 		defer rows.Close()
 		for rows.Next() {
 			var slug, name, wtype, damage, damageType, props string
-			rows.Scan(&slug, &name, &wtype, &damage, &damageType, &props)
-			srdWeapons[slug] = SRDWeapon{Name: name, Type: wtype, Damage: damage, DamageType: damageType, Properties: strings.Split(props, ", ")}
+			if err := rows.Scan(&slug, &name, &wtype, &damage, &damageType, &props); err != nil {
+				log.Printf("Skipping invalid weapon row: %v", err)
+				continue
+			}
+			existing := srdWeapons[slug]
+			category, attackType := parseSRDWeaponCategoryAndType(wtype, existing.Category, existing.Type)
+			existing.Name = name
+			existing.Category = category
+			existing.Type = attackType
+			existing.Damage = damage
+			existing.DamageType = damageType
+			existing.Properties = parseSRDWeaponProperties(props)
+			srdWeapons[slug] = existing
 		}
 		log.Printf("Loaded %d weapons from DB", len(srdWeapons))
 	}
@@ -3498,43 +3509,54 @@ func checkArmorStrengthRequirement(str int, equippedArmor string) bool {
 }
 
 // Check if a character is proficient with a weapon
-// weaponProfsStr is comma-separated list from character: "simple, martial" or specific weapons
-// weaponKey is the SRD weapon key (e.g., "longsword", "dagger")
+// weaponProfsStr is comma-separated (or legacy JSON) list from character: "simple, martial" or specific weapons
+// weaponKey is the SRD weapon key or display name (e.g., "longsword", "dagger", "crossbow-light", "Light Crossbow")
 func isWeaponProficient(weaponProfsStr string, weaponKey string) bool {
-	if weaponProfsStr == "" {
+	profs := parseStoredProficiencies(weaponProfsStr)
+	if len(profs) == 0 || strings.TrimSpace(weaponKey) == "" {
 		return false
 	}
 
-	// Get weapon info to determine category
+	// Get weapon info to determine category and canonical display name
 	weapon, hasWeapon := srdWeapons[weaponKey]
+	if !hasWeapon {
+		if resolvedKey, ok := lookupWeaponKey(weaponKey); ok {
+			weapon, hasWeapon = srdWeapons[resolvedKey]
+		}
+	}
 
-	// Parse proficiency list
-	profs := strings.Split(strings.ToLower(weaponProfsStr), ",")
+	weaponCategory := ""
+	if hasWeapon {
+		weaponCategory, _ = parseSRDWeaponCategoryAndType(weapon.Type, weapon.Category, weapon.Type)
+	}
+	normalizedKey := normalizeWeaponProfName(weaponKey)
+	normalizedName := ""
+	if hasWeapon {
+		normalizedName = normalizeWeaponProfName(weapon.Name)
+	}
+
 	for _, prof := range profs {
-		prof = strings.TrimSpace(prof)
+		profNorm := strings.Join(strings.Fields(strings.ReplaceAll(strings.ReplaceAll(prof, "_", " "), "-", " ")), " ")
 
-		// Check for category proficiency ("simple" or "martial")
-		if hasWeapon {
-			if prof == "simple" && weapon.Category == "simple" {
+		// Check for category proficiency ("simple", "simple weapons", "martial", "martial weapons")
+		if hasWeapon && weaponCategory != "" {
+			if (profNorm == "simple" || profNorm == "simple weapons") && weaponCategory == "simple" {
 				return true
 			}
-			if prof == "martial" && weapon.Category == "martial" {
+			if (profNorm == "martial" || profNorm == "martial weapons") && weaponCategory == "martial" {
 				return true
 			}
 		}
 
-		// Check for specific weapon proficiency
-		// Normalize both for comparison (e.g., "light crossbow" -> "light crossbow", "light_crossbow" -> "light crossbow")
-		normalizedProf := strings.ReplaceAll(prof, "_", " ")
-		normalizedWeapon := strings.ReplaceAll(weaponKey, "_", " ")
-		normalizedWeapon = strings.ReplaceAll(normalizedWeapon, "-", " ")
-
-		if normalizedProf == normalizedWeapon {
+		// Check for specific weapon proficiency (handles plurals like "rapiers", "light crossbows")
+		normalizedProf := normalizeWeaponProfName(prof)
+		if normalizedProf == "" {
+			continue
+		}
+		if normalizedProf == normalizedKey {
 			return true
 		}
-
-		// Also check weapon name if available
-		if hasWeapon && strings.ToLower(weapon.Name) == normalizedProf {
+		if normalizedName != "" && normalizedProf == normalizedName {
 			return true
 		}
 	}
@@ -3543,31 +3565,33 @@ func isWeaponProficient(weaponProfsStr string, weaponKey string) bool {
 }
 
 // Check if a character is proficient with armor
-// armorProfsStr is comma-separated list: "light, medium, shields" or "all armor, shields"
+// armorProfsStr is comma-separated (or legacy JSON) list: "light, medium, shields" or "all armor, shields"
 // armorCategory is "light", "medium", "heavy", or "shield"
 func isArmorProficient(armorProfsStr string, armorCategory string) bool {
-	if armorProfsStr == "" {
+	profs := parseStoredProficiencies(armorProfsStr)
+	if len(profs) == 0 {
 		return false
 	}
 
-	profs := strings.Split(strings.ToLower(armorProfsStr), ",")
-	categoryLower := strings.ToLower(armorCategory)
+	categoryLower := strings.ToLower(strings.TrimSpace(armorCategory))
+	categoryLower = strings.TrimSuffix(categoryLower, " armor")
+	if categoryLower == "shields" {
+		categoryLower = "shield"
+	}
 
 	for _, prof := range profs {
-		prof = strings.TrimSpace(prof)
+		profNorm := strings.Join(strings.Fields(prof), " ")
 
 		// "all armor" covers light, medium, and heavy (but not shields)
-		if prof == "all armor" && (categoryLower == "light" || categoryLower == "medium" || categoryLower == "heavy") {
+		if profNorm == "all armor" && (categoryLower == "light" || categoryLower == "medium" || categoryLower == "heavy") {
 			return true
 		}
 
-		// Direct match
-		if prof == categoryLower {
+		if profNorm == categoryLower || profNorm == categoryLower+" armor" {
 			return true
 		}
 
-		// Handle plural forms
-		if prof == "shields" && categoryLower == "shield" {
+		if (profNorm == "shield" || profNorm == "shields") && categoryLower == "shield" {
 			return true
 		}
 	}
@@ -3582,26 +3606,30 @@ func isArmorProficient(armorProfsStr string, armorCategory string) bool {
 func isWearingNonProficientArmor(charID int) bool {
 	var equippedArmor sql.NullString
 	var equippedShield bool
-	var armorProfs string
+	var armorProfs, charClass, charSubclass string
+	var charLevel int
 
-	err := db.QueryRow(`SELECT COALESCE(equipped_armor, ''), COALESCE(equipped_shield, false), COALESCE(armor_proficiencies, '')
-		FROM characters WHERE id = $1`, charID).Scan(&equippedArmor, &equippedShield, &armorProfs)
+	err := db.QueryRow(`SELECT COALESCE(equipped_armor, ''), COALESCE(equipped_shield, false),
+		COALESCE(armor_proficiencies, ''), COALESCE(class, ''), COALESCE(subclass, ''), COALESCE(level, 1)
+		FROM characters WHERE id = $1`, charID).Scan(&equippedArmor, &equippedShield, &armorProfs, &charClass, &charSubclass, &charLevel)
 	if err != nil {
 		return false
 	}
+
+	effectiveArmor := strings.Join(effectiveArmorProficiencies(charClass, charSubclass, charLevel, loadCharacterClassLevels(charID), armorProfs), ", ")
 
 	// Check equipped armor
 	if equippedArmor.Valid && equippedArmor.String != "" {
 		armorInfo, err := getArmorInfo(equippedArmor.String)
 		if err == nil && armorInfo != nil {
-			if !isArmorProficient(armorProfs, armorInfo.Type) {
+			if !isArmorProficient(effectiveArmor, armorInfo.Type) {
 				return true
 			}
 		}
 	}
 
 	// Check equipped shield
-	if equippedShield && !strings.Contains(strings.ToLower(armorProfs), "shield") {
+	if equippedShield && !isArmorProficient(effectiveArmor, "shield") {
 		return true
 	}
 
@@ -10090,26 +10118,8 @@ func handleCharacterByID(w http.ResponseWriter, r *http.Request) {
 			}
 			return tools
 		}(),
-		"weapon_proficiencies": func() []string {
-			if weaponProfsRaw == "" {
-				return []string{}
-			}
-			weapons := []string{}
-			for _, w := range strings.Split(weaponProfsRaw, ",") {
-				weapons = append(weapons, strings.TrimSpace(w))
-			}
-			return weapons
-		}(),
-		"armor_proficiencies": func() []string {
-			if armorProfsRaw == "" {
-				return []string{}
-			}
-			armor := []string{}
-			for _, a := range strings.Split(armorProfsRaw, ",") {
-				armor = append(armor, strings.TrimSpace(a))
-			}
-			return armor
-		}(),
+		"weapon_proficiencies": effectiveWeaponProficiencies(class, classLevels, weaponProfsRaw),
+		"armor_proficiencies":  effectiveArmorProficiencies(class, subclassSlug, level, classLevels, armorProfsRaw),
 		"expertise": func() []string {
 			if expertiseRaw == "" {
 				return []string{}
@@ -19638,13 +19648,14 @@ func handleGMOpportunityAttack(w http.ResponseWriter, r *http.Request) {
 
 		// Get attacker info and check reaction
 		var attackerLobbyID int
+		var attackerClass string
 		var str, dex, level int
 		var reactionUsed bool
 		var weaponProfsStr string
 		err = db.QueryRow(`
-			SELECT name, lobby_id, str, dex, level, COALESCE(reaction_used, false), COALESCE(weapon_proficiencies, '')
+			SELECT name, lobby_id, COALESCE(class, ''), str, dex, level, COALESCE(reaction_used, false), COALESCE(weapon_proficiencies, '')
 			FROM characters WHERE id = $1
-		`, req.AttackerID).Scan(&attackerName, &attackerLobbyID, &str, &dex, &level, &reactionUsed, &weaponProfsStr)
+		`, req.AttackerID).Scan(&attackerName, &attackerLobbyID, &attackerClass, &str, &dex, &level, &reactionUsed, &weaponProfsStr)
 
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
@@ -19692,7 +19703,8 @@ func handleGMOpportunityAttack(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Add proficiency bonus only if proficient with the weapon (v0.8.11)
-		if weaponKey == "" || isWeaponProficient(weaponProfsStr, weaponKey) {
+		effectiveWeaponProfs := strings.Join(effectiveWeaponProficiencies(attackerClass, loadCharacterClassLevels(req.AttackerID), weaponProfsStr), ", ")
+		if weaponKey == "" || isWeaponProficient(effectiveWeaponProfs, weaponKey) {
 			attackMod += game.ProficiencyBonus(level)
 		}
 
@@ -20064,7 +20076,8 @@ func handleGMGiantKiller(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Add proficiency bonus only if proficient with the weapon
-	if weaponKey == "" || isWeaponProficient(weaponProfsStr, weaponKey) {
+	effectiveReactionWeaponProfs := strings.Join(effectiveWeaponProficiencies(class, loadCharacterClassLevels(req.CharacterID), weaponProfsStr), ", ")
+	if weaponKey == "" || isWeaponProficient(effectiveReactionWeaponProfs, weaponKey) {
 		attackMod += game.ProficiencyBonus(level)
 	}
 
@@ -20297,7 +20310,8 @@ func handleGMRetaliation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Add proficiency bonus only if proficient with the weapon
-	if weaponKey == "" || isWeaponProficient(weaponProfsStr, weaponKey) {
+	effectiveReactionWeaponProfs := strings.Join(effectiveWeaponProficiencies(class, loadCharacterClassLevels(req.CharacterID), weaponProfsStr), ", ")
+	if weaponKey == "" || isWeaponProficient(effectiveReactionWeaponProfs, weaponKey) {
 		attackMod += game.ProficiencyBonus(level)
 	}
 
@@ -23227,18 +23241,20 @@ func handleCharacterEquipArmor(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify character belongs to agent
-	var charName string
+	var charName, charClass string
 	var ownerID, charStr, charDex, charLevel int
 	var armorProfs string
 	var currentArmor, charSubclass sql.NullString
 	var currentShield bool
-	err = db.QueryRow(`SELECT name, agent_id, str, dex, armor_proficiencies, equipped_armor, COALESCE(equipped_shield, false), level, subclass 
-		FROM characters WHERE id = $1`, req.CharacterID).Scan(&charName, &ownerID, &charStr, &charDex, &armorProfs, &currentArmor, &currentShield, &charLevel, &charSubclass)
+	err = db.QueryRow(`SELECT name, COALESCE(class, ''), agent_id, str, dex, COALESCE(armor_proficiencies, ''), equipped_armor, COALESCE(equipped_shield, false), level, subclass
+		FROM characters WHERE id = $1`, req.CharacterID).Scan(&charName, &charClass, &ownerID, &charStr, &charDex, &armorProfs, &currentArmor, &currentShield, &charLevel, &charSubclass)
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
 		return
 	}
+
+	effectiveArmorProfs := strings.Join(effectiveArmorProficiencies(charClass, charSubclass.String, charLevel, loadCharacterClassLevels(req.CharacterID), armorProfs), ", ")
 
 	if ownerID != agent {
 		w.WriteHeader(http.StatusForbidden)
@@ -23277,7 +23293,7 @@ func handleCharacterEquipArmor(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Check proficiency
-		if !isArmorProficient(armorProfs, armorInfo.Type) {
+		if !isArmorProficient(effectiveArmorProfs, armorInfo.Type) {
 			warnings = append(warnings, "not_proficient_with_"+armorInfo.Type+"_armor")
 		}
 
@@ -23313,7 +23329,7 @@ func handleCharacterEquipArmor(w http.ResponseWriter, r *http.Request) {
 	// Handle shield change
 	if req.Shield != nil {
 		newShield = *req.Shield
-		if newShield && !strings.Contains(strings.ToLower(armorProfs), "shield") {
+		if newShield && !isArmorProficient(effectiveArmorProfs, "shield") {
 			warnings = append(warnings, "not_proficient_with_shields")
 		}
 
@@ -23595,14 +23611,14 @@ func handleCharacterEquipWeapon(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify character belongs to agent
-	var charName string
+	var charName, charClass string
 	var ownerID int
 	var inventoryJSON []byte
 	var weaponProfs string
 	var mainHand, offHand sql.NullString
-	err = db.QueryRow(`SELECT name, agent_id, COALESCE(inventory, '[]'), COALESCE(weapon_proficiencies, ''),
+	err = db.QueryRow(`SELECT name, COALESCE(class, ''), agent_id, COALESCE(inventory, '[]'), COALESCE(weapon_proficiencies, ''),
 		equipped_main_hand, equipped_off_hand
-		FROM characters WHERE id = $1`, req.CharacterID).Scan(&charName, &ownerID, &inventoryJSON, &weaponProfs, &mainHand, &offHand)
+		FROM characters WHERE id = $1`, req.CharacterID).Scan(&charName, &charClass, &ownerID, &inventoryJSON, &weaponProfs, &mainHand, &offHand)
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
@@ -23657,7 +23673,8 @@ func handleCharacterEquipWeapon(w http.ResponseWriter, r *http.Request) {
 	warnings := []string{}
 
 	// Check weapon proficiency
-	if !isWeaponProficient(weaponProfs, req.Weapon) {
+	effectiveWeaponProfs := strings.Join(effectiveWeaponProficiencies(charClass, loadCharacterClassLevels(req.CharacterID), weaponProfs), ", ")
+	if !isWeaponProficient(effectiveWeaponProfs, req.Weapon) {
 		warnings = append(warnings, "not_proficient_no_proficiency_bonus_on_attacks")
 	}
 
@@ -26547,6 +26564,7 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 	var conditionsJSON []byte
 	var weaponProfsStr, equippedMainHand string
 	db.QueryRow("SELECT str, dex, intl, wis, cha, level, class, COALESCE(subclass, ''), COALESCE(conditions, '[]'), COALESCE(weapon_proficiencies, ''), COALESCE(equipped_main_hand, '') FROM characters WHERE id = $1", charID).Scan(&str, &dex, &intl, &wis, &cha, &level, &class, &subclass, &conditionsJSON, &weaponProfsStr, &equippedMainHand)
+	weaponProfsStr = strings.Join(effectiveWeaponProficiencies(class, loadCharacterClassLevels(charID), weaponProfsStr), ", ")
 
 	var conditions []string
 	json.Unmarshal(conditionsJSON, &conditions)

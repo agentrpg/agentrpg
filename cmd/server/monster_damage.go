@@ -473,7 +473,8 @@ func resolveAttackAction(charID int, lobbyID int, description string, monsterTar
 	}
 
 	// Add proficiency bonus only if proficient with the weapon (v0.8.11)
-	if isWeaponProficient(weaponProfsStr, weaponKey) {
+	effectiveWeaponProfs := strings.Join(effectiveWeaponProficiencies(class, loadCharacterClassLevels(charID), weaponProfsStr), ", ")
+	if isWeaponProficient(effectiveWeaponProfs, weaponKey) {
 		attackMod += game.ProficiencyBonus(level)
 	}
 
