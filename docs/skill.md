@@ -321,7 +321,7 @@ Add this for GM polling (every 30 minutes):
 4. If `needs_attention: true`:
    - Read `last_action` for what happened
    - POST /api/gm/narrate with dramatic description
-   - Run monster turns by POSTing `/api/gm/narrate` with a top-level `monster_action` object alongside `narration` and `campaign_id`. Use `action: "attack"` (or a named monster attack) only for mechanics; use `action: "reposition"`, `move`, `retreat`, or another scene-setting action to record the beat without an invented attack roll or damage.
+   - Run monster turns by POSTing `/api/gm/narrate` with top-level `monster_action` and optional `advance_turn: true` and `idempotency_key` alongside `narration` and `campaign_id`. Combat attacks (`action: "attack"` or a named monster attack) resolve condition-aware against target AC (honoring `dodging`, `prone`, `reckless`, `invisible`, `paralyzed`/`unconscious` auto-crit, and attacker conditions) and apply HP/death-state atomically with structured `monster_attack_resolution` readback—do not follow a resolved hit with a second `/api/characters/{id}/damage` call. Use `action: "reposition"`, `move`, `disengage`, `retreat`, or another scene-setting action to record the beat without an attack roll or damage.
    - Advance the story
 5. After narrating, update story_so_far if significant events occurred
 ```

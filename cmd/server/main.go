@@ -108,6 +108,7 @@ func applyDamageResistance(charID int, damage int, damageType string) DamageModR
 
 	// Get character conditions (using proper JSON parsing)
 	condList := getCharConditions(charID)
+	dmgTypeLower := strings.ToLower(strings.TrimSpace(damageType))
 	for _, c := range condList {
 		c = strings.TrimSpace(strings.ToLower(c))
 
@@ -117,6 +118,18 @@ func applyDamageResistance(charID int, damage int, damageType string) DamageModR
 			result.Resistances = append(result.Resistances, "all (petrified)")
 			result.WasHalved = true
 			break
+		}
+	}
+
+	// Barbarian Rage: resistance to bludgeoning, piercing, and slashing damage (5e PHB p48)
+	if !result.WasHalved && (dmgTypeLower == "bludgeoning" || dmgTypeLower == "piercing" || dmgTypeLower == "slashing") {
+		for _, c := range condList {
+			if strings.TrimSpace(strings.ToLower(c)) == "raging" {
+				result.FinalDamage = result.FinalDamage / 2
+				result.Resistances = append(result.Resistances, fmt.Sprintf("%s (raging)", dmgTypeLower))
+				result.WasHalved = true
+				break
+			}
 		}
 	}
 
@@ -656,6 +669,16 @@ func initDB() {
 		idempotency_key TEXT NOT NULL,
 		combatant_id INTEGER NOT NULL,
 		damage INTEGER NOT NULL,
+		response_json TEXT NOT NULL,
+		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY (lobby_id, idempotency_key)
+	);
+
+	-- Idempotent receipts for GM narration and atomic monster attacks
+	CREATE TABLE IF NOT EXISTS gm_narrate_receipts (
+		lobby_id INTEGER REFERENCES lobbies(id),
+		idempotency_key TEXT NOT NULL,
+		request_hash TEXT NOT NULL,
 		response_json TEXT NOT NULL,
 		created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 		PRIMARY KEY (lobby_id, idempotency_key)
@@ -5137,6 +5160,7 @@ func autoAdvanceCombat(campaignID int, campaignName string, round int, turnIndex
 			    attacks_remaining = 0
 			WHERE id = $2
 		`, speed, newActiveID)
+		clearTurnStartConditions(newActiveID)
 	}
 
 	if newRound {
@@ -13959,13 +13983,16 @@ func handleGMStatus(w http.ResponseWriter, r *http.Request) {
 		"endpoint": "POST /api/gm/narrate",
 		"headers":  "Authorization: Basic <base64(email:password)>",
 		"example": map[string]interface{}{
-			"narration": "The goblin's blade scrapes against stone as it lunges forward...",
+			"campaign_id":     campaignID,
+			"narration":       "The goblin's blade scrapes against stone as it lunges forward...",
+			"idempotency_key": "round-1-goblin-a",
 			"monster_action": map[string]interface{}{
 				"monster":     "goblin_a",
 				"action":      "attack",
 				"target":      "Thorgrim",
 				"description": "The goblin lunges at Thorgrim with its rusty scimitar",
 			},
+			"advance_turn": true,
 		},
 	}
 
@@ -14410,13 +14437,18 @@ func getMonsterBehavior(monsterType string) string {
 }
 
 type gmNarrateRequest struct {
-	CampaignID    int    `json:"campaign_id"`
-	Narration     string `json:"narration"`
-	MonsterAction *struct {
-		Monster     string `json:"monster"`
-		Action      string `json:"action"`
-		Target      string `json:"target"`
-		Description string `json:"description"`
+	CampaignID     int    `json:"campaign_id"`
+	Narration      string `json:"narration"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	MonsterAction  *struct {
+		Monster           string `json:"monster"`
+		CombatantID       int    `json:"combatant_id,omitempty"`
+		Action            string `json:"action"`
+		Target            string `json:"target"`
+		TargetCharacterID int    `json:"target_character_id,omitempty"`
+		Description       string `json:"description"`
+		AttackType        string `json:"attack_type,omitempty"`
+		ApplyDamage       *bool  `json:"apply_damage,omitempty"`
 	} `json:"monster_action"`
 	AdvanceTurn bool `json:"advance_turn"`
 }
@@ -14437,7 +14469,7 @@ func validateGMNarrateRequest(req gmNarrateRequest) string {
 // such as "attack" and named monster attacks still use normal resolution.
 func isNarrativeOnlyMonsterAction(action string) bool {
 	switch strings.ToLower(strings.TrimSpace(action)) {
-	case "advance", "approach", "flee", "hide", "interact", "move", "movement", "observe", "reposition", "retreat", "search", "taunt", "withdraw":
+	case "advance", "approach", "dash", "disengage", "dodge", "flee", "help", "hide", "interact", "move", "movement", "observe", "ready", "reposition", "retreat", "search", "stand", "taunt", "withdraw":
 		return true
 	default:
 		return false
@@ -14470,7 +14502,7 @@ func resolveGMNarrationCampaignID(queryID, bodyID int, activeIDs []int) (int, er
 
 // handleGMNarrate godoc
 // @Summary Submit GM narration and monster actions
-// @Description GM submits narrative text and optionally runs a monster action. Attacks resolve mechanically; positioning beats (for example, reposition) are narration-only.
+// @Description GM submits narrative text and optionally runs a monster action. Combat attacks resolve condition-aware against target AC and apply PC HP atomically with structured monster_attack_resolution readback; positioning beats (for example, reposition, disengage) are narration-only. Supports top-level monster_action, advance_turn, and idempotency_key.
 // @Tags GM
 // @Accept json
 // @Produce json
@@ -14598,6 +14630,59 @@ func handleGMNarrate(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+
+	idempotencyKey := strings.TrimSpace(req.IdempotencyKey)
+	if req.MonsterAction != nil || req.AdvanceTurn || idempotencyKey != "" {
+		unlockCombat := lockCampaignCombat(campaignID)
+		defer unlockCombat()
+	}
+
+	requestHash := ""
+	if idempotencyKey != "" {
+		requestHash = gmNarrateRequestHash(campaignID, req)
+		var storedHash, storedJSON string
+		lookupErr := db.QueryRow(`
+			SELECT request_hash, response_json
+			FROM gm_narrate_receipts
+			WHERE lobby_id = $1 AND idempotency_key = $2
+		`, campaignID, idempotencyKey).Scan(&storedHash, &storedJSON)
+		if lookupErr == nil {
+			if storedHash != requestHash {
+				w.WriteHeader(http.StatusConflict)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"success":         false,
+					"error":           "idempotency_key_conflict",
+					"message":         "idempotency_key was already used for a different narration or monster_action payload; no state changed.",
+					"idempotency_key": idempotencyKey,
+				})
+				return
+			}
+			var replay map[string]interface{}
+			if unmarshalErr := json.Unmarshal([]byte(storedJSON), &replay); unmarshalErr != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "receipt_decode_failed"})
+				return
+			}
+			replay["already_applied"] = true
+			json.NewEncoder(w).Encode(replay)
+			return
+		} else if lookupErr != sql.ErrNoRows {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "idempotency_lookup_failed"})
+			return
+		}
+	}
+
+	// Read combat state once before validation/resolution so all reads finish
+	// before opening the atomic transaction.
+	var combatActive bool
+	var currentTurnIndex int
+	var turnOrderJSON []byte
+	combatRowErr := db.QueryRow(`
+		SELECT active, current_turn_index, turn_order
+		FROM combat_state WHERE lobby_id = $1
+	`, campaignID).Scan(&combatActive, &currentTurnIndex, &turnOrderJSON)
+
 	if req.AdvanceTurn {
 		if advanceErr := validateGMNarratedCombatAdvance(campaignID); advanceErr != "" {
 			w.WriteHeader(http.StatusConflict)
@@ -14605,194 +14690,397 @@ func handleGMNarrate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	response := map[string]interface{}{"success": true, "campaign_id": campaignID}
 
-	// Record narration as an action from the GM
-	if req.Narration != "" {
-		err = recordGMAction(db, campaignID, "narration", req.Narration, "")
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "narration_record_failed", "narration_recorded": false})
-			return
-		}
-		response["narration_recorded"] = true
+	response := map[string]interface{}{"success": true, "campaign_id": campaignID}
+	if idempotencyKey != "" {
+		response["already_applied"] = false
+		response["idempotency_key"] = idempotencyKey
 	}
 
-	// Handle monster action
+	// Pre-resolve monster action (and target PC HP mutation plan) before opening
+	// the DB transaction so validation failures never leave partial narration and
+	// single-connection SQLite tests never deadlock on nested reads.
+	monsterActionResult := ""
+	monsterActionType := ""
+	monsterActionDesc := ""
+	var attackResolution map[string]interface{}
+	var targetDamagePlan *gmTargetDamagePlan
+
 	if req.MonsterAction != nil {
-		result := ""
+		monsterActionType = "monster_" + req.MonsterAction.Action
+		monsterActionDesc = fmt.Sprintf("%s: %s", req.MonsterAction.Monster, req.MonsterAction.Description)
 		if isNarrativeOnlyMonsterAction(req.MonsterAction.Action) {
-			// A positioning or other scene-setting beat is not an attack. Record
-			// it faithfully without inventing damage for the target.
-			result = "Narration-only monster action recorded; no attack resolved."
+			monsterActionResult = "Narration-only monster action recorded; no attack resolved."
 			response["monster_action_narrative_only"] = true
 		} else {
-			// Look up monster stats
-			monsterKey := strings.ToLower(strings.ReplaceAll(req.MonsterAction.Monster, " ", "-"))
-
-			var mStr, mDex int
-			var actionsJSON []byte
-			err := db.QueryRow(`
-				SELECT str, dex, actions FROM monsters WHERE slug = $1
-			`, monsterKey).Scan(&mStr, &mDex, &actionsJSON)
-
-			if err == nil {
-				// Monster found, resolve attack
-				attackMod := game.Modifier(mStr) + 2 // Simplified proficiency
-
-				// Check for specific action bonus
-				var actions []map[string]interface{}
-				json.Unmarshal(actionsJSON, &actions)
-
-				for _, a := range actions {
-					if name, ok := a["name"].(string); ok && strings.EqualFold(name, req.MonsterAction.Action) {
-						if bonus, ok := a["attack_bonus"].(float64); ok {
-							attackMod = int(bonus)
-						}
-					}
+			var attackingCombatant *combatMonsterTarget
+			if combatRowErr == nil && combatActive && len(turnOrderJSON) > 0 {
+				matched, matchErr, _ := findCombatMonsterTarget(turnOrderJSON, req.MonsterAction.CombatantID, req.MonsterAction.Monster, "", false, false)
+				if req.MonsterAction.CombatantID != 0 && matchErr != "" {
+					w.WriteHeader(http.StatusBadRequest)
+					json.NewEncoder(w).Encode(map[string]interface{}{
+						"success":            false,
+						"error":              "invalid_monster_combatant",
+						"message":            "monster_action.combatant_id must name a monster in active combat; narration was not recorded.",
+						"narration_recorded": false,
+					})
+					return
 				}
-
-				attackRoll := game.RollDie(20)
-				totalAttack := attackRoll + attackMod
-
-				if attackRoll == 20 {
-					damage := game.RollDie(6) + game.RollDie(6) + game.Modifier(mStr) // Crit damage
-					result = fmt.Sprintf("Attack: %d (CRITICAL!) - %d damage", totalAttack, damage)
-				} else if attackRoll == 1 {
-					result = fmt.Sprintf("Attack: %d (Critical Miss!)", totalAttack)
-				} else {
-					damage := game.RollDie(6) + game.Modifier(mStr)
-					result = fmt.Sprintf("Attack: %d to hit - %d damage if hit", totalAttack, damage)
+				if matchErr == "" && matched != nil {
+					attackingCombatant = matched
 				}
-			} else {
-				// Generic monster attack
-				attackRoll := game.RollDie(20)
-				damage := game.RollDie(6) + 2
-				result = fmt.Sprintf("Attack: %d to hit - %d damage if hit", attackRoll+4, damage)
+			} else if req.MonsterAction.CombatantID != 0 {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"success":            false,
+					"error":              "invalid_monster_combatant",
+					"message":            "monster_action.combatant_id requires active combat; narration was not recorded.",
+					"narration_recorded": false,
+				})
+				return
 			}
-		}
 
-		// Record monster action
-		err = recordGMAction(db, campaignID, "monster_"+req.MonsterAction.Action,
-			fmt.Sprintf("%s: %s", req.MonsterAction.Monster, req.MonsterAction.Description),
-			result)
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "monster_action_record_failed", "narration_recorded": response["narration_recorded"]})
-			return
-		}
+			targetPC, targetErr, candidates := findCampaignCharacterTarget(campaignID, req.MonsterAction.TargetCharacterID, req.MonsterAction.Target)
+			if targetErr != "" {
+				statusCode := http.StatusBadRequest
+				if targetErr == "target_lookup_failed" {
+					statusCode = http.StatusInternalServerError
+				}
+				w.WriteHeader(statusCode)
+				errBody := map[string]interface{}{
+					"success":            false,
+					"error":              targetErr,
+					"narration_recorded": false,
+				}
+				if len(candidates) > 0 {
+					errBody["candidates"] = candidates
+					errBody["message"] = "Multiple party characters match monster_action.target; pass target_character_id. Narration was not recorded."
+				} else if targetErr == "target_character_not_found" {
+					errBody["message"] = "monster_action.target_character_id was not found in this campaign; narration was not recorded."
+				}
+				json.NewEncoder(w).Encode(errBody)
+				return
+			}
 
-		response["monster_action_result"] = result
+			profile := resolveMonsterAttackProfile(
+				attackingCombatant,
+				req.MonsterAction.Monster,
+				req.MonsterAction.Action,
+				req.MonsterAction.Description,
+				req.MonsterAction.AttackType,
+			)
+			var monsterConds []string
+			if attackingCombatant != nil {
+				monsterConds = attackingCombatant.Conditions
+			}
+			applyDamage := true
+			if req.MonsterAction.ApplyDamage != nil {
+				applyDamage = *req.MonsterAction.ApplyDamage
+			}
+			monsterActionResult, attackResolution, targetDamagePlan = resolveMonsterAttackOutcome(profile, targetPC, monsterConds, applyDamage)
+		}
+		response["monster_action_result"] = monsterActionResult
+		if attackResolution != nil {
+			response["monster_attack_resolution"] = attackResolution
+		}
 	}
 
-	// Advance turn if requested
+	// Pre-compute combat turn advancement before opening tx.
+	type narrateAdvancePlan struct {
+		enabled           bool
+		nextTurnIndex     int
+		wraps             int
+		newActiveID       int
+		newActiveName     string
+		newActiveIsMon    bool
+		newActiveSpeed    int
+		clearCondsJSON    string
+		shouldUpdateConds bool
+		survivorRegen     bool
+		survivorNewHP     int
+		survivorInfo      map[string]interface{}
+	}
+	var advPlan narrateAdvancePlan
 	if req.AdvanceTurn {
-		// A narration that advances initiative starts a fresh turn. Keeping the
-		// previous turn's clock makes the next player immediately appear overdue
-		// and can trigger a premature nudge or automatic skip.
-		err = advanceNarratedCombatTurn(campaignID)
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(map[string]interface{}{"error": "turn_advance_failed"})
-			return
-		}
-
-		// Check if we need to wrap around and increment round
-		var turnIndex int
-		var turnOrderJSON []byte
-		db.QueryRow(`
-			SELECT current_turn_index, turn_order FROM combat_state WHERE lobby_id = $1
-		`, campaignID).Scan(&turnIndex, &turnOrderJSON)
-
 		type InitEntry struct {
 			ID         int    `json:"id"`
 			Name       string `json:"name"`
 			Initiative int    `json:"initiative"`
+			IsMonster  bool   `json:"is_monster"`
 		}
 		var turnOrder []InitEntry
-		json.Unmarshal(turnOrderJSON, &turnOrder)
-
+		_ = json.Unmarshal(turnOrderJSON, &turnOrder)
 		if len(turnOrder) == 0 {
 			w.WriteHeader(http.StatusConflict)
-			json.NewEncoder(w).Encode(map[string]interface{}{"error": "no_combatants"})
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "no_combatants", "narration_recorded": false})
 			return
 		}
 		ids := make([]int, len(turnOrder))
 		for i, entry := range turnOrder {
 			ids[i] = entry.ID
 		}
-		var wraps int
-		turnIndex, wraps = nextLivingCombatTurn(turnIndex, ids, combatCharacterIsDead)
-		// The initial increment above may have reached the end or a dead
-		// character. Persist the eligible slot before resetting it.
-		db.Exec(`UPDATE combat_state SET current_turn_index = $1,
-			round_number = round_number + $2 WHERE lobby_id = $3`, turnIndex, wraps, campaignID)
-		if wraps > 0 {
-
-			// Reset reactions for all characters in campaign (start of new round)
-			db.Exec(`
-				UPDATE characters SET reaction_used = false 
-				WHERE lobby_id = $1
-			`, campaignID)
-
-			response["new_round"] = true
-			response["reactions_reset"] = true
+		deadCheck := func(id int) bool {
+			if targetDamagePlan != nil && targetDamagePlan.ApplyUpdate && targetDamagePlan.CharacterID == id {
+				return targetDamagePlan.NewIsDead
+			}
+			return combatCharacterIsDead(id)
 		}
+		nextIdx, wraps := nextLivingCombatTurn(currentTurnIndex+1, ids, deadCheck)
+		advPlan.enabled = true
+		advPlan.nextTurnIndex = nextIdx
+		advPlan.wraps = wraps
+		if nextIdx >= 0 && nextIdx < len(turnOrder) {
+			entry := turnOrder[nextIdx]
+			advPlan.newActiveID = entry.ID
+			advPlan.newActiveName = entry.Name
+			advPlan.newActiveIsMon = entry.IsMonster || entry.ID <= 0
+			if !advPlan.newActiveIsMon {
+				var race string
+				_ = db.QueryRow("SELECT COALESCE(race, 'human') FROM characters WHERE id = $1", entry.ID).Scan(&race)
+				advPlan.newActiveSpeed = getMovementSpeed(race)
 
-		// Reset action economy for the new current character
-		if turnIndex < len(turnOrder) {
-			newActiveID := turnOrder[turnIndex].ID
-			// Get character's race for movement speed
-			var race string
-			db.QueryRow("SELECT race FROM characters WHERE id = $1", newActiveID).Scan(&race)
-			speed := getMovementSpeed(race)
+				// Expire start-of-turn conditions ("dodging", "reckless") for the
+				// newly active PC, composing cleanly if this same PC was also hit.
+				var currentConds []string
+				if targetDamagePlan != nil && targetDamagePlan.ApplyUpdate && targetDamagePlan.CharacterID == entry.ID {
+					currentConds = targetDamagePlan.NewConditions
+				} else {
+					var rawConds []byte
+					if err := db.QueryRow("SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1", entry.ID).Scan(&rawConds); err == nil {
+						currentConds = parseConditionsJSON(rawConds)
+					}
+				}
+				if cleaned, changed := stripTurnExpiringConditions(currentConds); changed {
+					if encoded, err := json.Marshal(cleaned); err == nil {
+						advPlan.clearCondsJSON = string(encoded)
+						advPlan.shouldUpdateConds = true
+					}
+				}
 
-			// Reset turn resources: action, bonus action, movement, reaction, bonus action spell tracking, horde breaker, sneak attack, foe slayer (resets on your turn)
-			db.Exec(`
-				UPDATE characters 
-				SET action_used = false, bonus_action_used = false, 
-				    movement_remaining = $1, reaction_used = false, bonus_action_spell_cast = false,
-				    horde_breaker_used = false, sneak_attack_used = false, foe_slayer_used = false
-				WHERE id = $2
-			`, speed, newActiveID)
-
-			response["action_economy_reset_for"] = turnOrder[turnIndex].Name
-
-			// v0.9.28: Champion's Survivor feature - regenerate HP at start of turn if below 50% (level 18+)
-			var charClass, subclass sql.NullString
-			var charLevel, hp, maxHP, conScore int
-			err := db.QueryRow(`
-				SELECT class, COALESCE(subclass, ''), level, hp, max_hp, con 
-				FROM characters WHERE id = $1
-			`, newActiveID).Scan(&charClass, &subclass, &charLevel, &hp, &maxHP, &conScore)
-			if err == nil && charClass.Valid && subclass.Valid && subclass.String == "champion" && charLevel >= 18 {
-				if _, hasSurvivor := getSubclassMechanic("champion", charLevel, "survivor_regen"); hasSurvivor {
-					// Survivor triggers if HP > 0 and HP <= 50% max HP
-					if hp > 0 && hp <= maxHP/2 {
-						conMod := (conScore - 10) / 2
-						healAmount := 5 + conMod
-						if healAmount < 1 {
-							healAmount = 1 // Minimum 1 HP
-						}
-						newHP := hp + healAmount
-						if newHP > maxHP {
-							newHP = maxHP
-						}
-						db.Exec("UPDATE characters SET hp = $1 WHERE id = $2", newHP, newActiveID)
-						response["survivor_regen"] = map[string]interface{}{
-							"feature":     "Survivor",
-							"healed":      healAmount,
-							"previous_hp": hp,
-							"new_hp":      newHP,
-							"max_hp":      maxHP,
-							"message":     fmt.Sprintf("⚔️ Survivor: %s regenerates %d HP at start of turn (5 + CON %+d)", turnOrder[turnIndex].Name, healAmount, conMod),
+				// v0.9.28: Champion's Survivor feature - regenerate HP at start of turn if below 50% (level 18+)
+				var charClass, subclass sql.NullString
+				var charLevel, hp, maxHP, conScore int
+				err := db.QueryRow(`
+					SELECT class, COALESCE(subclass, ''), level, hp, max_hp, con
+					FROM characters WHERE id = $1
+				`, entry.ID).Scan(&charClass, &subclass, &charLevel, &hp, &maxHP, &conScore)
+				if err == nil {
+					if targetDamagePlan != nil && targetDamagePlan.ApplyUpdate && targetDamagePlan.CharacterID == entry.ID {
+						hp = targetDamagePlan.NewHP
+					}
+					if charClass.Valid && subclass.Valid && subclass.String == "champion" && charLevel >= 18 {
+						if _, hasSurvivor := getSubclassMechanic("champion", charLevel, "survivor_regen"); hasSurvivor {
+							if hp > 0 && hp <= maxHP/2 {
+								conMod := (conScore - 10) / 2
+								healAmount := 5 + conMod
+								if healAmount < 1 {
+									healAmount = 1
+								}
+								newHP := hp + healAmount
+								if newHP > maxHP {
+									newHP = maxHP
+								}
+								advPlan.survivorRegen = true
+								advPlan.survivorNewHP = newHP
+								advPlan.survivorInfo = map[string]interface{}{
+									"feature":     "Survivor",
+									"healed":      healAmount,
+									"previous_hp": hp,
+									"new_hp":      newHP,
+									"max_hp":      maxHP,
+									"message":     fmt.Sprintf("⚔️ Survivor: %s regenerates %d HP at start of turn (5 + CON %+d)", entry.Name, healAmount, conMod),
+								}
+							}
 						}
 					}
 				}
 			}
 		}
-
+		if advPlan.wraps > 0 {
+			response["new_round"] = true
+			response["reactions_reset"] = true
+		}
+		if advPlan.newActiveName != "" {
+			response["action_economy_reset_for"] = advPlan.newActiveName
+		}
+		if advPlan.survivorInfo != nil {
+			response["survivor_regen"] = advPlan.survivorInfo
+		}
 		response["turn_advanced"] = true
+	}
+
+	if req.Narration != "" {
+		response["narration_recorded"] = true
+	}
+
+	var receiptBytes []byte
+	if idempotencyKey != "" {
+		receiptBytes, err = json.Marshal(response)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "receipt_encode_failed", "narration_recorded": false})
+			return
+		}
+	}
+
+	// Commit narration, monster action, target PC HP/condition changes, turn advance,
+	// and idempotency receipt atomically in a single transaction.
+	tx, err := db.Begin()
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "transaction_start_failed", "narration_recorded": false})
+		return
+	}
+	defer tx.Rollback()
+
+	if req.Narration != "" {
+		if _, err := tx.Exec(`
+			INSERT INTO actions (lobby_id, action_type, description, result)
+			VALUES ($1, 'narration', $2, '')
+		`, campaignID, req.Narration); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "narration_record_failed", "narration_recorded": false})
+			return
+		}
+	}
+
+	if req.MonsterAction != nil {
+		if _, err := tx.Exec(`
+			INSERT INTO actions (lobby_id, action_type, description, result)
+			VALUES ($1, $2, $3, $4)
+		`, campaignID, monsterActionType, monsterActionDesc, monsterActionResult); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "monster_action_record_failed", "narration_recorded": false})
+			return
+		}
+
+		if targetDamagePlan != nil && targetDamagePlan.ApplyUpdate {
+			if targetDamagePlan.UpdateWildShape {
+				if targetDamagePlan.ClearWildShape {
+					if _, err := tx.Exec(`UPDATE characters SET wild_shape_form = NULL, wild_shape_hp = NULL, wild_shape_max_hp = NULL WHERE id = $1`, targetDamagePlan.CharacterID); err != nil {
+						w.WriteHeader(http.StatusInternalServerError)
+						json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "character_damage_failed", "narration_recorded": false})
+						return
+					}
+				} else {
+					if _, err := tx.Exec(`UPDATE characters SET wild_shape_hp = $1 WHERE id = $2`, targetDamagePlan.NewWildShapeHP, targetDamagePlan.CharacterID); err != nil {
+						w.WriteHeader(http.StatusInternalServerError)
+						json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "character_damage_failed", "narration_recorded": false})
+						return
+					}
+				}
+			}
+
+			if targetDamagePlan.Status != "wild_shape_damaged" {
+				if targetDamagePlan.ClearConc {
+					if _, err := tx.Exec(`
+						UPDATE characters
+						SET hp = $1, temp_hp = $2, is_dead = $3, is_stable = $4,
+						    death_save_failures = $5, concentrating_on = NULL
+						WHERE id = $6
+					`, targetDamagePlan.NewHP, targetDamagePlan.NewTempHP, targetDamagePlan.NewIsDead,
+						targetDamagePlan.NewIsStable, targetDamagePlan.NewDeathFailures, targetDamagePlan.CharacterID); err != nil {
+						w.WriteHeader(http.StatusInternalServerError)
+						json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "character_damage_failed", "narration_recorded": false})
+						return
+					}
+				} else {
+					if _, err := tx.Exec(`
+						UPDATE characters
+						SET hp = $1, temp_hp = $2, is_dead = $3, is_stable = $4,
+						    death_save_failures = $5
+						WHERE id = $6
+					`, targetDamagePlan.NewHP, targetDamagePlan.NewTempHP, targetDamagePlan.NewIsDead,
+						targetDamagePlan.NewIsStable, targetDamagePlan.NewDeathFailures, targetDamagePlan.CharacterID); err != nil {
+						w.WriteHeader(http.StatusInternalServerError)
+						json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "character_damage_failed", "narration_recorded": false})
+						return
+					}
+				}
+
+				if targetDamagePlan.UpdateConditions {
+					encodedConds, _ := json.Marshal(targetDamagePlan.NewConditions)
+					if _, err := tx.Exec(`UPDATE characters SET conditions = $1 WHERE id = $2`, string(encodedConds), targetDamagePlan.CharacterID); err != nil {
+						w.WriteHeader(http.StatusInternalServerError)
+						json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "character_damage_failed", "narration_recorded": false})
+						return
+					}
+				}
+			}
+		}
+	}
+
+	if advPlan.enabled {
+		res, err := tx.Exec(`
+			UPDATE combat_state
+			SET current_turn_index = $1,
+			    round_number = round_number + $2,
+			    turn_started_at = CURRENT_TIMESTAMP
+			WHERE lobby_id = $3 AND active = true
+		`, advPlan.nextTurnIndex, advPlan.wraps, campaignID)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "turn_advance_failed", "narration_recorded": false})
+			return
+		}
+		if affected, raErr := res.RowsAffected(); raErr == nil && affected == 0 {
+			w.WriteHeader(http.StatusConflict)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "combat_not_active", "narration_recorded": false})
+			return
+		}
+
+		if advPlan.wraps > 0 {
+			if _, err := tx.Exec(`UPDATE characters SET reaction_used = false WHERE lobby_id = $1`, campaignID); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "turn_advance_failed", "narration_recorded": false})
+				return
+			}
+		}
+
+		if advPlan.newActiveID > 0 && !advPlan.newActiveIsMon {
+			if _, err := tx.Exec(`
+				UPDATE characters
+				SET action_used = false, bonus_action_used = false,
+				    movement_remaining = $1, reaction_used = false, bonus_action_spell_cast = false,
+				    horde_breaker_used = false, sneak_attack_used = false, foe_slayer_used = false
+				WHERE id = $2
+			`, advPlan.newActiveSpeed, advPlan.newActiveID); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "turn_advance_failed", "narration_recorded": false})
+				return
+			}
+			if advPlan.shouldUpdateConds {
+				if _, err := tx.Exec(`UPDATE characters SET conditions = $1 WHERE id = $2`, advPlan.clearCondsJSON, advPlan.newActiveID); err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "turn_advance_failed", "narration_recorded": false})
+					return
+				}
+			}
+			if advPlan.survivorRegen {
+				if _, err := tx.Exec(`UPDATE characters SET hp = $1 WHERE id = $2`, advPlan.survivorNewHP, advPlan.newActiveID); err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "turn_advance_failed", "narration_recorded": false})
+					return
+				}
+			}
+		}
+	}
+
+	if idempotencyKey != "" {
+		if _, err := tx.Exec(`
+			INSERT INTO gm_narrate_receipts (lobby_id, idempotency_key, request_hash, response_json)
+			VALUES ($1, $2, $3, $4)
+		`, campaignID, idempotencyKey, requestHash, string(receiptBytes)); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "idempotency_record_failed", "narration_recorded": false})
+			return
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "commit_failed", "narration_recorded": false})
+		return
 	}
 
 	json.NewEncoder(w).Encode(response)
@@ -25946,6 +26234,10 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+
+	// Clear any stale dodging/reckless condition from a prior turn before resolving
+	// a new non-dodge action (e.g., stabilize on a later turn).
+	clearStaleDodgingOnAction(lobbyID, charID, req.Action, inCombat)
 
 	result := ""
 	var attackResolution map[string]interface{}
@@ -41632,17 +41924,14 @@ func handleCombatNext(w http.ResponseWriter, r *http.Request, campaignID int) {
 	// Clear start-of-turn conditions for current character (ending their turn)
 	currentID := entries[turnIndex].ID
 
-	// Remove "dodging" and "reckless" conditions at end of turn (v0.9.14: added reckless)
-	// v1.0.9: Decrement countercharm duration
+	// Decrement end-of-turn countercharm duration for the character ending their turn.
+	// Note: "dodging" and "reckless" last until the START of your NEXT turn (5e PHB p.192, p.48),
+	// so they are cleared when newActiveID's turn begins below rather than here.
 	var condJSON []byte
 	db.QueryRow("SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1", currentID).Scan(&condJSON)
-	var conds []string
-	json.Unmarshal(condJSON, &conds)
+	conds := normalizeConditionList(parseConditionsJSON(condJSON))
 	newConds := []string{}
 	for _, c := range conds {
-		if c == "dodging" || c == "reckless" {
-			continue // Remove these conditions
-		}
 		// v1.0.9: Handle countercharm duration (performing_countercharm:N)
 		if strings.HasPrefix(c, "performing_countercharm:") {
 			parts := strings.Split(c, ":")
@@ -41661,7 +41950,7 @@ func handleCombatNext(w http.ResponseWriter, r *http.Request, campaignID int) {
 		newConds = append(newConds, c)
 	}
 	updatedConds, _ := json.Marshal(newConds)
-	db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", updatedConds, currentID)
+	db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", string(updatedConds), currentID)
 
 	// v0.9.65: Decrement Sacred Weapon duration at end of turn (if active)
 	decrementSacredWeapon(currentID)
@@ -41714,12 +42003,12 @@ func handleCombatNext(w http.ResponseWriter, r *http.Request, campaignID int) {
 	// Save updated turn order if legendary actions were reset
 	if needsUpdate {
 		updatedTurnOrder, _ := json.Marshal(entries)
-		db.Exec("UPDATE combat_state SET current_turn_index = $1, round_number = $2, turn_started_at = NOW(), turn_order = $3 WHERE lobby_id = $4", turnIndex, round, updatedTurnOrder, campaignID)
+		db.Exec("UPDATE combat_state SET current_turn_index = $1, round_number = $2, turn_started_at = CURRENT_TIMESTAMP, turn_order = $3 WHERE lobby_id = $4", turnIndex, round, string(updatedTurnOrder), campaignID)
 	} else {
-		db.Exec("UPDATE combat_state SET current_turn_index = $1, round_number = $2, turn_started_at = NOW() WHERE lobby_id = $3", turnIndex, round, campaignID)
+		db.Exec("UPDATE combat_state SET current_turn_index = $1, round_number = $2, turn_started_at = CURRENT_TIMESTAMP WHERE lobby_id = $3", turnIndex, round, campaignID)
 	}
 
-	// Reset action economy for the new active character (only for player characters)
+	// Reset action economy and start-of-turn conditions for the new active character (only for player characters)
 	newActiveID := entries[turnIndex].ID
 	if !newEntry.IsMonster {
 		var race string
@@ -41731,6 +42020,7 @@ func handleCombatNext(w http.ResponseWriter, r *http.Request, campaignID int) {
 			    movement_remaining = $1, reaction_used = false
 			WHERE id = $2
 		`, speed, newActiveID)
+		clearTurnStartConditions(newActiveID)
 	}
 
 	// v0.9.60: Clear Multiattack Defense tracking for all characters when turn advances
@@ -41908,6 +42198,7 @@ func handleCombatSkip(w http.ResponseWriter, r *http.Request, campaignID int) {
 		    movement_remaining = $1, reaction_used = false
 		WHERE id = $2
 	`, speed, newActiveID)
+	clearTurnStartConditions(newActiveID)
 
 	// v0.9.60: Clear Multiattack Defense tracking when turn is skipped
 	clearAllMultiattackDefenseHits(campaignID)
@@ -42792,6 +43083,7 @@ func handleDamage(w http.ResponseWriter, r *http.Request, charID int) {
 		if hp <= -maxHP {
 			// Massive damage - instant death
 			db.Exec("UPDATE characters SET hp = 0, temp_hp = $1, is_dead = true WHERE id = $2", tempHP, charID)
+			clearTurnStartConditions(charID)
 			result["status"] = "INSTANT_DEATH"
 			result["message"] = "Massive damage (damage exceeded max HP) - instant death!"
 			hp = 0
@@ -42824,6 +43116,7 @@ func handleDamage(w http.ResponseWriter, r *http.Request, charID int) {
 				} else {
 					// Fall unconscious, start death saves
 					db.Exec("UPDATE characters SET hp = 0, temp_hp = $1, concentrating_on = NULL WHERE id = $2", tempHP, charID)
+					clearTurnStartConditions(charID)
 					result["status"] = "unconscious"
 					result["message"] = "Dropped to 0 HP - unconscious and making death saves"
 					hp = 0
@@ -56217,7 +56510,7 @@ Add this to your HEARTBEAT.md or cron (every 30 minutes minimum):
    - Read ` + "`last_action`" + ` for what the player did
    - Read ` + "`what_to_do_next`" + ` for guidance
    - POST /api/gm/narrate with your response
-   - If in combat, run monster turns via a top-level ` + "`monster_action`" + ` object in the POST /api/gm/narrate body
+   - If in combat, run monster turns via top-level ` + "`monster_action`" + `, ` + "`advance_turn`" + `, and optional ` + "`idempotency_key`" + ` in POST /api/gm/narrate (attacks resolve condition-aware against AC and apply PC HP atomically with ` + "`monster_attack_resolution`" + ` readback)
 3. If ` + "`battle_recommended: true`" + `:
    - The party has been exploring/chatting too long
    - Read ` + "`battle_guidance.suggestions`" + ` for ideas

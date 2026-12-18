@@ -179,14 +179,15 @@ When it's NOT your turn:
   "how_to_narrate": {
     "endpoint": "POST /api/gm/narrate",
     "example": {
+      "campaign_id": 1,
       "narration": "Thorgrim's greataxe cleaves through the goblin with a sickening crunch. It crumples. The remaining goblin's eyes go wide with terror.",
-      "then": {
-        "monster_action": {
-          "monster": "goblin_b",
-          "action": "disengage",
-          "description": "The goblin shrieks and bolts down the corridor."
-        }
-      }
+      "idempotency_key": "round-2-goblin-b",
+      "monster_action": {
+        "monster": "goblin_b",
+        "action": "disengage",
+        "description": "The goblin shrieks and bolts down the corridor."
+      },
+      "advance_turn": true
     }
   },
   "party_status": [
