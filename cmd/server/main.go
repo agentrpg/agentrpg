@@ -10613,14 +10613,15 @@ func handleCharacterByID(w http.ResponseWriter, r *http.Request) {
 	// Class Resources (v0.8.69 - Ki, Rage, Sorcery Points, etc.)
 	chaMod := game.Modifier(cha)
 	maxResources := game.AllMaxClassResources(class, level, chaMod)
+	var charCurrentResources map[string]int
 	if len(maxResources) > 0 {
 		// Get current resource usage
-		currentResources := getCurrentClassResources(charID)
+		charCurrentResources = getCurrentClassResources(charID)
 
 		resourceList := []map[string]interface{}{}
 		for _, res := range game.ClassResources(class) {
 			if max, ok := maxResources[res.Key]; ok && max > 0 {
-				current := currentResources[res.Key]
+				current := charCurrentResources[res.Key]
 				resourceList = append(resourceList, map[string]interface{}{
 					"name":          res.Name,
 					"key":           res.Key,
@@ -10633,6 +10634,26 @@ func handleCharacterByID(w http.ResponseWriter, r *http.Request) {
 		}
 		response["class_resources"] = resourceList
 		response["class_resources_tip"] = "Use POST /api/characters/{id}/use-resource to spend resources."
+	}
+
+	// Slot recovery info (Wizard Arcane Recovery / Circle of the Land Druid Natural Recovery)
+	var charClassLevels map[string]int
+	json.Unmarshal(classLevelsJSON, &charClassLevels)
+	var charSlotsUsed map[string]int
+	json.Unmarshal(slotsUsedJSON, &charSlotsUsed)
+	charTotalSlots := effectiveSpellSlotsTotal(class, level, charClassLevels)
+	if charCurrentResources == nil {
+		charCurrentResources = getCurrentClassResources(charID)
+	}
+	if slotRecInfo := buildSlotRecoveryInfo(
+		charID, class, subclassRaw.String, level, charClassLevels,
+		charTotalSlots, charSlotsUsed, charCurrentResources, false, isDead,
+	); slotRecInfo != nil {
+		response["slot_recovery"] = slotRecInfo
+		response["class_resources_tip"] = fmt.Sprintf(
+			"Use POST /api/characters/%d/use-resource (with optional recover_slots for %s) or POST /api/characters/%d/short-rest with recover_slots.",
+			charID, slotRecInfo["ability"], charID,
+		)
 	}
 
 	// Training Progress (v0.8.59 - Downtime Activities)
@@ -11580,22 +11601,48 @@ func handleMyTurn(w http.ResponseWriter, r *http.Request) {
 	// Add class resources (v0.8.69 - Ki, Rage, Sorcery Points, etc.)
 	myTurnChaMod := game.Modifier(cha)
 	maxResources := game.AllMaxClassResources(class, level, myTurnChaMod)
+	myTurnCurrentResources := getCurrentClassResources(charID)
 	if len(maxResources) > 0 {
-		currentResources := getCurrentClassResources(charID)
 		resourceList := []map[string]interface{}{}
 		for _, res := range game.ClassResources(class) {
 			if max, ok := maxResources[res.Key]; ok && max > 0 {
-				current := currentResources[res.Key]
+				current := myTurnCurrentResources[res.Key]
 				resourceList = append(resourceList, map[string]interface{}{
 					"name":          res.Name,
 					"key":           res.Key,
 					"current":       current,
 					"max":           max,
 					"recover_short": res.RecoverShort,
+					"recover_long":  res.RecoverLong,
 				})
 			}
 		}
 		characterInfo["class_resources"] = resourceList
+	}
+
+	// Surface Arcane Recovery / Natural Recovery status and guidance
+	var myTurnClassLevels map[string]int
+	json.Unmarshal(classLevelsJSONMyTurn, &myTurnClassLevels)
+	myTurnEffectiveTotalSlots := effectiveSpellSlotsTotal(class, level, myTurnClassLevels)
+	myTurnSlotRecovery := buildSlotRecoveryInfo(
+		charID, class, charSubclass.String, level, myTurnClassLevels,
+		myTurnEffectiveTotalSlots, slotsUsed, myTurnCurrentResources, inCombat, isDead,
+	)
+	if myTurnSlotRecovery != nil {
+		characterInfo["slot_recovery"] = myTurnSlotRecovery
+		if canRecover, ok := myTurnSlotRecovery["can_recover_now"].(bool); ok && canRecover {
+			abilityKey, _ := myTurnSlotRecovery["ability"].(string)
+			abilityName, _ := myTurnSlotRecovery["name"].(string)
+			maxCombined, _ := myTurnSlotRecovery["max_combined_levels"].(int)
+			rulesReminder[abilityKey] = fmt.Sprintf(
+				"%s is available (recover expended spell slots up to %d combined level(s), max 5th level). Call POST /api/characters/%d/use-resource with {\"resource\":\"%s\"} (or optional recover_slots) or POST /api/characters/%d/short-rest with {\"hit_dice\":0,\"recover_slots\":[...]}.",
+				abilityName, maxCombined, charID, abilityKey, charID,
+			)
+			suggestions = append(suggestions, fmt.Sprintf(
+				"%s is ready: recover expended spell slots (up to %d combined level(s)) via POST /api/characters/%d/use-resource or POST /api/characters/%d/short-rest.",
+				abilityName, maxCombined, charID, charID,
+			))
+		}
 	}
 
 	// v0.9.15: Add Wild Shape info for Druids
@@ -11966,6 +12013,30 @@ func handleMyTurn(w http.ResponseWriter, r *http.Request) {
 		enemySummary = append(enemySummary, summary)
 	}
 
+	// Build your_options (include out-of-combat short rest & slot recovery when alive)
+	yourOptions := map[string]interface{}{
+		"actions":       actions,
+		"bonus_actions": buildBonusActions(classKey, actionUsed, bonusActionUsed, conditions, charSubclass.String, level, subclassChoices, hordeUsed),
+		"movement":      buildMovementInfo(race, movementRemaining, conditions),
+		"reaction":      reactionStatus,
+		"action_economy": buildActionEconomy(class, level, actionUsed, bonusActionUsed, reactionUsed,
+			movementRemaining, race, bonusActionSpellCast, cantripsOnlyWarning, conditions,
+			actionStatus, bonusActionStatus, reactionStatus, attacksRemaining),
+	}
+	if !inCombat && !isDead {
+		var myTurnHitDiceSpent int
+		_ = db.QueryRow(`SELECT COALESCE(hit_dice_spent, 0) FROM characters WHERE id = $1`, charID).Scan(&myTurnHitDiceSpent)
+		yourOptions["short_rest"] = buildShortRestOption(
+			charID, class, level, hp, maxHP, myTurnHitDiceSpent,
+			myTurnCurrentResources, maxResources, myTurnSlotRecovery,
+		)
+		if myTurnSlotRecovery != nil {
+			if canRecover, ok := myTurnSlotRecovery["can_recover_now"].(bool); ok && canRecover {
+				yourOptions["slot_recovery"] = myTurnSlotRecovery
+			}
+		}
+	}
+
 	// Build response
 	response := map[string]interface{}{
 		"is_my_turn": isMyTurn,
@@ -11978,15 +12049,7 @@ func handleMyTurn(w http.ResponseWriter, r *http.Request) {
 			"terrain":       "",      // TODO: track terrain when position system is built
 			"in_combat":     inCombat,
 		},
-		"your_options": map[string]interface{}{
-			"actions":       actions,
-			"bonus_actions": buildBonusActions(classKey, actionUsed, bonusActionUsed, conditions, charSubclass.String, level, subclassChoices, hordeUsed),
-			"movement":      buildMovementInfo(race, movementRemaining, conditions),
-			"reaction":      reactionStatus,
-			"action_economy": buildActionEconomy(class, level, actionUsed, bonusActionUsed, reactionUsed,
-				movementRemaining, race, bonusActionSpellCast, cantripsOnlyWarning, conditions,
-				actionStatus, bonusActionStatus, reactionStatus, attacksRemaining),
-		},
+		"your_options":         yourOptions,
 		"tactical_suggestions": suggestions,
 		"rules_reminder":       rulesReminder,
 		"recent_events":        recentEvents,
@@ -18398,12 +18461,12 @@ func containsSkill(skills []string, skill string) bool {
 
 // handleGMUpdateCharacter godoc
 // @Summary Update a character's attributes
-// @Description GM can update character class, race, background, items, stats, hp, and death state.
+// @Description GM can update character class, race, background, items, stats, hp, death state, and restore expended spell slots.
 // @Tags GM
 // @Accept json
 // @Produce json
 // @Security BasicAuth
-// @Param request body object{character_id=int,class=string,race=string,background=string,items=[]string,str=int,dex=int,con=int,intl=int,wis=int,cha=int,hp=int,max_hp=int,level=int,name=string,is_dead=bool} true "Character updates"
+// @Param request body object{character_id=int,class=string,race=string,background=string,items=[]string,str=int,dex=int,con=int,intl=int,wis=int,cha=int,hp=int,max_hp=int,level=int,name=string,is_dead=bool,restore_spell_slots=[]int} true "Character updates"
 // @Success 200 {object} map[string]interface{} "Updated character"
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 400 {object} map[string]interface{} "Bad request"
@@ -18422,22 +18485,23 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		CharacterID int      `json:"character_id"`
-		Class       *string  `json:"class"`
-		Race        *string  `json:"race"`
-		Background  *string  `json:"background"`
-		Items       []string `json:"items"`
-		STR         *int     `json:"str"`
-		DEX         *int     `json:"dex"`
-		CON         *int     `json:"con"`
-		INT         *int     `json:"intl"`
-		WIS         *int     `json:"wis"`
-		CHA         *int     `json:"cha"`
-		HP          *int     `json:"hp"`
-		MaxHP       *int     `json:"max_hp"`
-		Level       *int     `json:"level"`
-		Name        *string  `json:"name"`
-		IsDead      *bool    `json:"is_dead"`
+		CharacterID       int      `json:"character_id"`
+		Class             *string  `json:"class"`
+		Race              *string  `json:"race"`
+		Background        *string  `json:"background"`
+		Items             []string `json:"items"`
+		STR               *int     `json:"str"`
+		DEX               *int     `json:"dex"`
+		CON               *int     `json:"con"`
+		INT               *int     `json:"intl"`
+		WIS               *int     `json:"wis"`
+		CHA               *int     `json:"cha"`
+		HP                *int     `json:"hp"`
+		MaxHP             *int     `json:"max_hp"`
+		Level             *int     `json:"level"`
+		Name              *string  `json:"name"`
+		IsDead            *bool    `json:"is_dead"`
+		RestoreSpellSlots []int    `json:"restore_spell_slots"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -18572,6 +18636,50 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 		updates = append(updates, "is_dead = false", "death_save_successes = 0", "death_save_failures = 0", "is_stable = false")
 	}
 
+	var restoredSpellSlotsSummary []string
+	var updatedSpellSlotsPayload map[string]interface{}
+	if len(req.RestoreSpellSlots) > 0 {
+		var slotClass string
+		var slotLevel int
+		var slotClassLevelsJSON, slotUsedJSON []byte
+		err = db.QueryRow(`SELECT class, level, COALESCE(class_levels, '{}'), COALESCE(spell_slots_used, '{}') FROM characters WHERE id = $1`, req.CharacterID).Scan(
+			&slotClass, &slotLevel, &slotClassLevelsJSON, &slotUsedJSON,
+		)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error", "details": err.Error()})
+			return
+		}
+		if req.Class != nil {
+			slotClass = *req.Class
+		}
+		if req.Level != nil {
+			slotLevel = *req.Level
+		}
+		slotClassLevels := make(map[string]int)
+		json.Unmarshal(slotClassLevelsJSON, &slotClassLevels)
+		slotUsed := make(map[string]int)
+		json.Unmarshal(slotUsedJSON, &slotUsed)
+
+		totalSlots := effectiveSpellSlotsTotal(slotClass, slotLevel, slotClassLevels)
+		updatedUsed, summary, errCode, errMsg := validateAndPlanGMSpellSlotRestore(totalSlots, slotUsed, req.RestoreSpellSlots)
+		if errCode != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":       errCode,
+				"message":     errMsg,
+				"spell_slots": buildSpellSlotsPayload(totalSlots, slotUsed),
+			})
+			return
+		}
+		updatedUsedJSON, _ := json.Marshal(updatedUsed)
+		updates = append(updates, fmt.Sprintf("spell_slots_used = $%d", argNum))
+		args = append(args, updatedUsedJSON)
+		argNum++
+		restoredSpellSlotsSummary = summary
+		updatedSpellSlotsPayload = buildSpellSlotsPayload(totalSlots, updatedUsed)
+	}
+
 	if len(updates) == 0 && len(req.Items) == 0 {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "no_updates", "message": "No fields to update"})
@@ -18632,12 +18740,17 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	json.NewEncoder(w).Encode(map[string]interface{}{
+	resp := map[string]interface{}{
 		"success":   true,
 		"message":   "Character updated",
 		"character": char,
 		"items":     items,
-	})
+	}
+	if updatedSpellSlotsPayload != nil {
+		resp["spell_slots"] = updatedSpellSlotsPayload
+		resp["restored_spell_slots"] = restoredSpellSlotsSummary
+	}
+	json.NewEncoder(w).Encode(resp)
 }
 
 // handleGMRevive godoc
@@ -43496,269 +43609,269 @@ func handleRemoveCondition(w http.ResponseWriter, r *http.Request, charID int) {
 	})
 }
 
-// handleRestoreSpellSlots godoc
-// @Summary Restore spell slots (long rest)
-// @Description Restore all spell slots for a character after a long rest
-// @Tags Combat
-// @Produce json
-// @Param id path int true "Character ID"
-// @Param Authorization header string true "Basic auth"
-// @Success 200 {object} map[string]interface{} "Spell slots restored"
-// @Router /characters/{id}/rest [post]
 // handleShortRest godoc
 // @Summary Take a short rest
-// @Description Spend hit dice to heal during a short rest (1+ hour). Warlock spell slots recover. Wizards can use Arcane Recovery and Circle of the Land Druids can use Natural Recovery to regain spell slots (v0.8.91).
+// @Description Take a short rest (1+ hour). Optionally spend hit dice to heal (hit_dice=0 allowed). Recovers short-rest class resources and Warlock Pact Magic slots. Wizards can use Arcane Recovery and Circle of the Land Druids can use Natural Recovery via recover_slots.
 // @Tags Characters
 // @Accept json
 // @Produce json
 // @Param id path int true "Character ID"
-// @Param request body object true "Short rest options" example({"hit_dice": 2, "recover_slots": [1, 2]})
+// @Param request body object{hit_dice=int,recover_slots=[]int} false "Short rest options (hit_dice optional; recover_slots for Arcane Recovery / Natural Recovery)"
 // @Success 200 {object} map[string]interface{} "Short rest results"
-// @Failure 400 {object} map[string]interface{} "No hit dice available, invalid slot recovery, or ability already used"
+// @Failure 400 {object} map[string]interface{} "Invalid JSON, insufficient hit dice, invalid slot recovery, or ability already used"
+// @Failure 401 {object} map[string]interface{} "Unauthorized"
+// @Failure 403 {object} map[string]interface{} "Not your character or campaign"
+// @Failure 404 {object} map[string]interface{} "Character not found"
+// @Failure 409 {object} map[string]interface{} "Dead character cannot rest"
 // @Security BasicAuth
 // @Router /characters/{id}/short-rest [post]
-// v0.9.71: getSlotRecoveryAbility moved to game.SlotRecoveryAbility
-
 func handleShortRest(w http.ResponseWriter, r *http.Request, charID int) {
 	w.Header().Set("Content-Type", "application/json")
 
-	// Parse request - how many hit dice to spend, optional slot recovery
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "method_not_allowed",
+			"message": "Method not allowed. Use POST.",
+		})
+		return
+	}
+
+	agentID, err := getAgentFromAuth(r)
+	if err != nil {
+		writeAuthError(w, err)
+		return
+	}
+
+	// Parse request - optional hit dice to spend and optional slot recovery
 	var req struct {
 		HitDice      int   `json:"hit_dice"`
 		RecoverSlots []int `json:"recover_slots"` // v0.8.91: Array of slot levels to recover (e.g., [1, 2] = recover one 1st and one 2nd level slot)
 	}
-	if r.Body == nil {
-		req.HitDice = 0
-	} else if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		req.HitDice = 0 // Default to 0 if not specified (don't spend hit dice unless requested)
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   "invalid_json",
+				"message": "Invalid JSON body",
+			})
+			return
+		}
 	}
 
-	// Get character info including subclass for Natural Recovery, class_levels for multiclass, and lobby_id for Song of Rest
-	var class string
-	var level, hp, maxHP, con, hitDiceSpent int
-	var subclass sql.NullString
-	var classLevelsJSON []byte
-	var lobbyID sql.NullInt64
-	err := db.QueryRow(`
-		SELECT class, level, hp, max_hp, con, COALESCE(hit_dice_spent, 0), subclass, COALESCE(class_levels, '{}'), lobby_id
-		FROM characters WHERE id = $1
-	`, charID).Scan(&class, &level, &hp, &maxHP, &con, &hitDiceSpent, &subclass, &classLevelsJSON, &lobbyID)
-	if err != nil {
+	if req.HitDice < 0 {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error": "Character not found",
+			"error":   "invalid_hit_dice",
+			"message": "hit_dice cannot be negative",
 		})
 		return
 	}
 
-	// Parse class_levels for multiclass detection
+	// Get character info including ownership, death state, slot usage, class resources, subclass, class_levels, and lobby_id
+	var ownerID int
+	var class string
+	var level, hp, maxHP, con, hitDiceSpent int
+	var isDead bool
+	var subclass sql.NullString
+	var classLevelsJSON, slotsUsedJSON, resourcesUsedJSON []byte
+	var lobbyID sql.NullInt64
+	err = db.QueryRow(`
+		SELECT agent_id, class, level, hp, max_hp, con, COALESCE(hit_dice_spent, 0), COALESCE(is_dead, false),
+			subclass, COALESCE(class_levels, '{}'), COALESCE(spell_slots_used, '{}'), COALESCE(class_resources_used, '{}'), lobby_id
+		FROM characters WHERE id = $1
+	`, charID).Scan(&ownerID, &class, &level, &hp, &maxHP, &con, &hitDiceSpent, &isDead,
+		&subclass, &classLevelsJSON, &slotsUsedJSON, &resourcesUsedJSON, &lobbyID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   "character_not_found",
+				"message": "Character not found",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "database_error",
+			"details": err.Error(),
+		})
+		return
+	}
+
+	// Allow character owner or campaign GM
+	authorized := ownerID == agentID
+	if !authorized && lobbyID.Valid {
+		var dmID int
+		if err := db.QueryRow(`SELECT dm_id FROM lobbies WHERE id = $1`, lobbyID.Int64).Scan(&dmID); err == nil && dmID == agentID {
+			authorized = true
+		}
+	}
+	if !authorized {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "not_your_character"})
+		return
+	}
+
+	if isDead {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "dead_character_cannot_rest",
+			"message": "Dead characters cannot take a short rest.",
+		})
+		return
+	}
+
+	// Parse class_levels, spell_slots_used, and class_resources_used
 	classLevels := make(map[string]int)
 	json.Unmarshal(classLevelsJSON, &classLevels)
+	usedSlots := make(map[string]int)
+	json.Unmarshal(slotsUsedJSON, &usedSlots)
+	resourcesUsed := make(map[string]int)
+	json.Unmarshal(resourcesUsedJSON, &resourcesUsed)
 
 	// Calculate available hit dice (total = level, available = level - spent)
 	hitDiceAvailable := level - hitDiceSpent
-
-	// If no hit dice requested, just report status
-	if req.HitDice <= 0 {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"success":            true,
-			"hit_dice_available": hitDiceAvailable,
-			"hit_dice_total":     level,
-			"hit_die_type":       fmt.Sprintf("d%d", game.HitDie(class)),
-			"hp":                 hp,
-			"max_hp":             maxHP,
-			"message":            "Short rest - no hit dice spent. Specify hit_dice to heal.",
-		})
-		return
+	if hitDiceAvailable < 0 {
+		hitDiceAvailable = 0
 	}
 
-	// Validate hit dice to spend
+	// Validate hit dice to spend BEFORE any writes
 	if req.HitDice > hitDiceAvailable {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":              "Not enough hit dice available",
+			"error":              "not_enough_hit_dice",
+			"message":            "Not enough hit dice available",
 			"hit_dice_available": hitDiceAvailable,
 			"hit_dice_requested": req.HitDice,
 		})
 		return
 	}
 
-	// Roll hit dice and heal
-	hitDieSize := game.HitDie(class)
-	conMod := game.Modifier(con)
-	totalHealing := 0
-	rolls := []int{}
-
-	for i := 0; i < req.HitDice; i++ {
-		roll := game.RollDie(hitDieSize)
-		healing := roll + conMod
-		if healing < 1 {
-			healing = 1 // Minimum 1 HP per die
-		}
-		rolls = append(rolls, roll)
-		totalHealing += healing
-	}
-
-	// v0.9.90: Song of Rest - Bard level 2+ grants extra healing to allies during short rest (PHB p54)
-	var songOfRestBonus int
-	var songOfRestDie int
-	var songOfRestBard string
-	if req.HitDice > 0 && lobbyID.Valid {
-		dieSize, bardName, available := getSongOfRestBonus(lobbyID.Int64, charID)
-		if available {
-			songOfRestDie = dieSize
-			songOfRestBard = bardName
-			songOfRestBonus = game.RollDie(dieSize)
-			totalHealing += songOfRestBonus
-		}
-	}
-
-	// Apply healing (can't exceed max HP)
-	newHP := hp + totalHealing
-	if newHP > maxHP {
-		newHP = maxHP
-	}
-	actualHealing := newHP - hp
-
-	// Update character
-	db.Exec(`
-		UPDATE characters SET 
-			hp = $1, 
-			hit_dice_spent = hit_dice_spent + $2
-		WHERE id = $3
-	`, newHP, req.HitDice, charID)
-
-	// v0.9.20: Check for Warlock levels - recover Pact Magic slots
-	// For multiclass, check class_levels; for single class, check primary class
-	warlockRecovery := ""
-	warlockLevel := 0
-	if len(classLevels) > 1 {
-		// Multiclass character - check for Warlock levels
-		for c, lvl := range classLevels {
-			if strings.ToLower(c) == "warlock" {
-				warlockLevel = lvl
-				break
-			}
-		}
-	} else if strings.ToLower(class) == "warlock" {
-		// Single class Warlock
-		warlockLevel = level
-	}
-
-	if warlockLevel > 0 {
-		if len(classLevels) > 1 {
-			// Multiclass: only reset pact_slots_used (keep regular spell slots)
-			db.Exec("UPDATE characters SET pact_slots_used = '{}' WHERE id = $1", charID)
-			warlockRecovery = fmt.Sprintf("Pact Magic slots recovered! (Warlock %d)", warlockLevel)
-		} else {
-			// Single class Warlock: reset spell_slots_used (backward compatible)
-			db.Exec("UPDATE characters SET spell_slots_used = '{}' WHERE id = $1", charID)
-			warlockRecovery = "Pact Magic spell slots recovered!"
-		}
-	}
-
-	// v0.8.91: Handle Arcane Recovery (Wizard) / Natural Recovery (Land Druid) slot recovery
-	var slotRecoveryResult map[string]interface{}
+	// Validate Arcane Recovery / Natural Recovery BEFORE any writes
 	subclassStr := ""
 	if subclass.Valid {
 		subclassStr = subclass.String
 	}
-
+	totalSlots := effectiveSpellSlotsTotal(class, level, classLevels)
+	var plannedRecovery *slotRecoveryPlan
 	if len(req.RecoverSlots) > 0 {
-		abilityName, maxCombined, maxSlotLevel := game.SlotRecoveryAbility(class, subclassStr, level)
-
-		if abilityName == "" {
+		abilityKey, abilityName, classLevel, maxCombined, maxSlotLevel := resolveSlotRecoveryCapability(class, subclassStr, level, classLevels)
+		if abilityKey == "" {
+			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
-				"error":   "Your class/subclass cannot recover spell slots on short rest",
+				"error":   "slot_recovery_unavailable",
+				"message": "Your class/subclass cannot recover spell slots on short rest",
 				"details": "Only Wizards (Arcane Recovery) and Circle of the Land Druids (Natural Recovery) can recover slots.",
 			})
 			return
 		}
 
-		// Check if ability has already been used (tracked as class resource)
-		current := getCurrentClassResources(charID)
-		if current[abilityName] <= 0 {
+		if 1-resourcesUsed[abilityKey] <= 0 {
+			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
-				"error":   fmt.Sprintf("%s has already been used since your last long rest", strings.ReplaceAll(abilityName, "_", " ")),
+				"error":   "resource_unavailable",
+				"message": fmt.Sprintf("%s has already been used since your last long rest", abilityName),
 				"details": "This ability can only be used once per long rest.",
 			})
 			return
 		}
 
-		// Validate recover_slots: each slot must be ≤ maxSlotLevel
-		totalLevels := 0
-		for _, slotLevel := range req.RecoverSlots {
-			if slotLevel < 1 || slotLevel > maxSlotLevel {
-				json.NewEncoder(w).Encode(map[string]interface{}{
-					"error":          fmt.Sprintf("Cannot recover %d-level slots with %s", slotLevel, strings.ReplaceAll(abilityName, "_", " ")),
-					"max_slot_level": maxSlotLevel,
-				})
-				return
+		plan, recErr := validateAndPlanSlotRecovery(
+			abilityKey, abilityName, classLevel, maxCombined, maxSlotLevel,
+			totalSlots, usedSlots, req.RecoverSlots, false,
+		)
+		if recErr != nil {
+			w.WriteHeader(recErr.Status)
+			json.NewEncoder(w).Encode(recErr.Payload)
+			return
+		}
+		plannedRecovery = plan
+	}
+
+	// Roll hit dice and heal only if hit dice were requested
+	hitDieSize := game.HitDie(class)
+	conMod := game.Modifier(con)
+	totalHealing := 0
+	actualHealing := 0
+	newHP := hp
+	rolls := []int{}
+
+	var songOfRestBonus int
+	var songOfRestDie int
+	var songOfRestBard string
+
+	if req.HitDice > 0 {
+		for i := 0; i < req.HitDice; i++ {
+			roll := game.RollDie(hitDieSize)
+			healing := roll + conMod
+			if healing < 1 {
+				healing = 1 // Minimum 1 HP per die
 			}
-			totalLevels += slotLevel
+			rolls = append(rolls, roll)
+			totalHealing += healing
 		}
 
-		// Validate total combined levels
-		if totalLevels > maxCombined {
+		// v0.9.90: Song of Rest - Bard level 2+ grants extra healing to allies during short rest (PHB p54)
+		if lobbyID.Valid {
+			dieSize, bardName, available := getSongOfRestBonus(lobbyID.Int64, charID)
+			if available {
+				songOfRestDie = dieSize
+				songOfRestBard = bardName
+				songOfRestBonus = game.RollDie(dieSize)
+				totalHealing += songOfRestBonus
+			}
+		}
+
+		// Apply healing (can't exceed max HP)
+		newHP = hp + totalHealing
+		if newHP > maxHP {
+			newHP = maxHP
+		}
+		actualHealing = newHP - hp
+
+		// Update character HP and hit dice spent
+		db.Exec(`
+			UPDATE characters SET
+				hp = $1,
+				hit_dice_spent = COALESCE(hit_dice_spent, 0) + $2
+			WHERE id = $3
+		`, newHP, req.HitDice, charID)
+	}
+
+	// v0.9.20: Check for Warlock levels - recover Pact Magic slots
+	warlockRecovery := ""
+	warlockLevel := classLevelFor(class, level, classLevels, "warlock")
+	if warlockLevel > 0 {
+		if len(classLevels) > 1 {
+			db.Exec("UPDATE characters SET pact_slots_used = '{}' WHERE id = $1", charID)
+			warlockRecovery = fmt.Sprintf("Pact Magic slots recovered! (Warlock %d)", warlockLevel)
+		} else {
+			db.Exec("UPDATE characters SET spell_slots_used = '{}' WHERE id = $1", charID)
+			usedSlots = map[string]int{}
+			warlockRecovery = "Pact Magic spell slots recovered!"
+		}
+	}
+
+	// v0.8.91: Apply Arcane Recovery (Wizard) / Natural Recovery (Land Druid) atomically
+	var slotRecoveryResult map[string]interface{}
+	if plannedRecovery != nil {
+		if err := applySlotRecoveryAtomic(charID, plannedRecovery.AbilityKey, plannedRecovery.UpdatedUsed, resourcesUsed); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(map[string]interface{}{
-				"error":           "Combined slot levels exceed maximum",
-				"total_requested": totalLevels,
-				"max_combined":    maxCombined,
-				"your_level":      level,
-				"details":         fmt.Sprintf("You can recover slots with combined levels up to %d (half your level, rounded up)", maxCombined),
+				"error":   "slot_recovery_failed",
+				"message": "Failed to persist spell slot recovery",
+				"details": err.Error(),
 			})
 			return
 		}
-
-		// Get current spell slots used and total slots
-		var usedJSON []byte
-		db.QueryRow("SELECT COALESCE(spell_slots_used, '{}') FROM characters WHERE id = $1", charID).Scan(&usedJSON)
-		used := make(map[string]int)
-		json.Unmarshal(usedJSON, &used)
-
-		totalSlots := game.SpellSlots(class, level)
-
-		// Count how many slots of each level we're recovering
-		slotsToRecover := make(map[int]int)
-		for _, slotLevel := range req.RecoverSlots {
-			slotsToRecover[slotLevel]++
-		}
-
-		// Validate we have used slots to recover for each level
-		for slotLevel, countToRecover := range slotsToRecover {
-			slotKey := fmt.Sprintf("%d", slotLevel)
-			usedAtLevel := used[slotKey]
-			if usedAtLevel < countToRecover {
-				json.NewEncoder(w).Encode(map[string]interface{}{
-					"error":       fmt.Sprintf("Cannot recover %d level %d slots - only %d used", countToRecover, slotLevel, usedAtLevel),
-					"used_slots":  used,
-					"total_slots": totalSlots,
-				})
-				return
-			}
-		}
-
-		// Apply recovery - reduce used slots
-		recovered := []string{}
-		for slotLevel, countToRecover := range slotsToRecover {
-			slotKey := fmt.Sprintf("%d", slotLevel)
-			used[slotKey] -= countToRecover
-			if used[slotKey] <= 0 {
-				delete(used, slotKey)
-			}
-			recovered = append(recovered, fmt.Sprintf("%d level %d", countToRecover, slotLevel))
-		}
-
-		// Save updated spell slots used
-		updatedJSON, _ := json.Marshal(used)
-		db.Exec("UPDATE characters SET spell_slots_used = $1 WHERE id = $2", updatedJSON, charID)
-
-		// Mark the ability as used
-		useClassResource(charID, abilityName, 1)
-
+		usedSlots = plannedRecovery.UpdatedUsed
 		slotRecoveryResult = map[string]interface{}{
-			"ability":         strings.ReplaceAll(abilityName, "_", " "),
-			"slots_recovered": recovered,
-			"total_levels":    totalLevels,
-			"max_combined":    maxCombined,
+			"ability":          strings.ReplaceAll(plannedRecovery.AbilityKey, "_", " "),
+			"slots_recovered":  plannedRecovery.SlotsRecovered,
+			"recovered_levels": plannedRecovery.PlannedLevels,
+			"total_levels":     plannedRecovery.TotalLevels,
+			"max_combined":     plannedRecovery.MaxCombined,
 		}
 	}
 
@@ -43867,10 +43980,21 @@ func handleShortRest(w http.ResponseWriter, r *http.Request, charID int) {
 		_ = maxSorceryPoints // Used for clarity in calculations
 	}
 
+	shortRestMessage := fmt.Sprintf("Short rest complete. Spent %d hit dice, healed %d HP.", req.HitDice, actualHealing)
+	if req.HitDice == 0 {
+		if plannedRecovery != nil {
+			shortRestMessage = fmt.Sprintf("Short rest complete. Restored %s spell slot(s) via %s.", strings.Join(plannedRecovery.SlotsRecovered, ", "), plannedRecovery.AbilityName)
+		} else {
+			shortRestMessage = "Short rest complete. No hit dice spent."
+		}
+	}
+
 	response := map[string]interface{}{
 		"success":            true,
 		"hit_dice_spent":     req.HitDice,
 		"hit_dice_remaining": hitDiceAvailable - req.HitDice,
+		"hit_dice_available": hitDiceAvailable - req.HitDice,
+		"hit_dice_total":     level,
 		"hit_die_type":       fmt.Sprintf("d%d", hitDieSize),
 		"rolls":              rolls,
 		"con_mod":            conMod,
@@ -43878,7 +44002,11 @@ func handleShortRest(w http.ResponseWriter, r *http.Request, charID int) {
 		"actual_healing":     actualHealing,
 		"hp":                 newHP,
 		"max_hp":             maxHP,
-		"message":            fmt.Sprintf("Short rest complete. Spent %d hit dice, healed %d HP.", req.HitDice, actualHealing),
+		"message":            shortRestMessage,
+	}
+
+	if len(totalSlots) > 0 {
+		response["spell_slots"] = buildSpellSlotsPayload(totalSlots, usedSlots)
 	}
 
 	if warlockRecovery != "" {
@@ -45228,21 +45356,29 @@ func handlePrepareSpells(w http.ResponseWriter, r *http.Request, charID int) {
 
 // handleUseResource godoc
 // @Summary Use a class resource
-// @Description Spend a class resource (Ki, Rage, Sorcery Points, etc.)
+// @Description Spend a class resource (Ki, Rage, Sorcery Points, Arcane Recovery, Natural Recovery, etc.). For arcane_recovery or natural_recovery, restores expended spell slots (levels 1-5) with combined levels up to ceil(class_level/2); pass recover_slots or omit to auto-select the highest expended slots.
 // @Tags Characters
 // @Accept json
 // @Produce json
 // @Param id path int true "Character ID"
-// @Param request body object true "Resource to use" example({"resource": "ki", "amount": 1})
-// @Success 200 {object} map[string]interface{} "Resource usage result"
-// @Failure 400 {object} map[string]interface{} "Invalid request or not enough resources"
+// @Param request body object{resource=string,amount=int,recover_slots=[]int} true "Resource to use (optional recover_slots array of spell slot levels for arcane_recovery/natural_recovery)"
+// @Success 200 {object} map[string]interface{} "Resource usage result (includes slot_recovery and spell_slots for Arcane/Natural Recovery)"
+// @Failure 400 {object} map[string]interface{} "Invalid JSON, missing resource, invalid slot selection, or insufficient resources"
+// @Failure 401 {object} map[string]interface{} "Unauthorized"
+// @Failure 403 {object} map[string]interface{} "Not your character"
+// @Failure 404 {object} map[string]interface{} "Character not found"
+// @Failure 409 {object} map[string]interface{} "Dead character cannot use slot recovery"
 // @Security BasicAuth
 // @Router /characters/{id}/use-resource [post]
 func handleUseResource(w http.ResponseWriter, r *http.Request, charID int) {
 	w.Header().Set("Content-Type", "application/json")
 
-	if r.Method != "POST" {
-		http.Error(w, "Method not allowed. Use POST.", http.StatusMethodNotAllowed)
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "method_not_allowed",
+			"message": "Method not allowed. Use POST.",
+		})
 		return
 	}
 
@@ -45252,11 +45388,25 @@ func handleUseResource(w http.ResponseWriter, r *http.Request, charID int) {
 		return
 	}
 
-	// Verify ownership
-	var ownerID int
-	err = db.QueryRow(`SELECT agent_id FROM characters WHERE id = $1`, charID).Scan(&ownerID)
+	// Verify ownership and load character state
+	var ownerID, level int
+	var class string
+	var subclass sql.NullString
+	var isDead bool
+	var classLevelsJSON, slotsUsedJSON, resourcesUsedJSON []byte
+	err = db.QueryRow(`
+		SELECT agent_id, class, COALESCE(subclass, ''), level, COALESCE(is_dead, false),
+			COALESCE(class_levels, '{}'), COALESCE(spell_slots_used, '{}'), COALESCE(class_resources_used, '{}')
+		FROM characters WHERE id = $1
+	`, charID).Scan(&ownerID, &class, &subclass, &level, &isDead, &classLevelsJSON, &slotsUsedJSON, &resourcesUsedJSON)
 	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
+		if err == sql.ErrNoRows {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error", "details": err.Error()})
 		return
 	}
 
@@ -45267,29 +45417,139 @@ func handleUseResource(w http.ResponseWriter, r *http.Request, charID int) {
 	}
 
 	var req struct {
-		Resource string `json:"resource"` // Resource key: ki, rage, sorcery_points, etc.
-		Amount   int    `json:"amount"`   // Amount to spend (default 1)
+		Resource     string `json:"resource"`      // Resource key: ki, rage, sorcery_points, arcane_recovery, etc.
+		Amount       int    `json:"amount"`        // Amount to spend (default 1)
+		RecoverSlots []int  `json:"recover_slots"` // Optional slot levels to recover for arcane_recovery / natural_recovery
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
 		return
 	}
 
-	if req.Resource == "" {
+	resourceKey := strings.ToLower(strings.TrimSpace(req.Resource))
+	if resourceKey == "" {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "missing_resource",
-			"message": "Specify 'resource' (ki, rage, sorcery_points, bardic_inspiration, channel_divinity, lay_on_hands, second_wind, action_surge, wild_shape, arcane_recovery)",
+			"message": "Specify 'resource' (ki, rage, sorcery_points, bardic_inspiration, channel_divinity, lay_on_hands, second_wind, action_surge, wild_shape, arcane_recovery, natural_recovery)",
 		})
 		return
 	}
 
-	if req.Amount <= 0 {
+	if req.Amount < 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "invalid_amount",
+			"message": "amount must be positive",
+		})
+		return
+	}
+	if req.Amount == 0 {
 		req.Amount = 1
 	}
 
-	success, errMsg, remaining := useClassResource(charID, req.Resource, req.Amount)
+	// Arcane Recovery (Wizard) and Natural Recovery (Circle of the Land Druid) restore expended spell slots atomically
+	if resourceKey == "arcane_recovery" || resourceKey == "natural_recovery" {
+		if isDead {
+			w.WriteHeader(http.StatusConflict)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   "character_dead",
+				"message": "Dead characters cannot recover spell slots.",
+			})
+			return
+		}
+		if req.Amount != 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   "invalid_amount",
+				"message": fmt.Sprintf("%s uses exactly 1 charge per long rest.", strings.ReplaceAll(resourceKey, "_", " ")),
+			})
+			return
+		}
+
+		classLevels := make(map[string]int)
+		json.Unmarshal(classLevelsJSON, &classLevels)
+		abilityKey, abilityName, classLevel, maxCombined, maxSlotLevel := resolveSlotRecoveryForKey(
+			resourceKey, class, subclass.String, level, classLevels,
+		)
+		if abilityKey == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   "resource_unavailable",
+				"message": fmt.Sprintf("Character (%s) cannot use %s", class, resourceKey),
+				"details": "Only Wizards (level 1+) can use arcane_recovery and Circle of the Land Druids (level 2+) can use natural_recovery.",
+			})
+			return
+		}
+
+		resourcesUsed := make(map[string]int)
+		json.Unmarshal(resourcesUsedJSON, &resourcesUsed)
+		if 1-resourcesUsed[abilityKey] <= 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   "resource_unavailable",
+				"message": fmt.Sprintf("%s has already been used since your last long rest", abilityName),
+			})
+			return
+		}
+
+		usedSlots := make(map[string]int)
+		json.Unmarshal(slotsUsedJSON, &usedSlots)
+		totalSlots := effectiveSpellSlotsTotal(class, level, classLevels)
+
+		plan, recErr := validateAndPlanSlotRecovery(
+			abilityKey, abilityName, classLevel, maxCombined, maxSlotLevel,
+			totalSlots, usedSlots, req.RecoverSlots, true,
+		)
+		if recErr != nil {
+			w.WriteHeader(recErr.Status)
+			json.NewEncoder(w).Encode(recErr.Payload)
+			return
+		}
+
+		if err := applySlotRecoveryAtomic(charID, abilityKey, plan.UpdatedUsed, resourcesUsed); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   "slot_recovery_failed",
+				"message": "Failed to persist spell slot recovery",
+				"details": err.Error(),
+			})
+			return
+		}
+
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":       true,
+			"resource":      abilityKey,
+			"resource_name": abilityName,
+			"spent":         1,
+			"remaining":     0,
+			"slot_recovery": map[string]interface{}{
+				"ability":          strings.ReplaceAll(abilityKey, "_", " "),
+				"slots_recovered":  plan.SlotsRecovered,
+				"recovered_levels": plan.PlannedLevels,
+				"total_levels":     plan.TotalLevels,
+				"max_combined":     plan.MaxCombined,
+			},
+			"spell_slots": buildSpellSlotsPayload(totalSlots, plan.UpdatedUsed),
+			"message":     fmt.Sprintf("Used %s and restored %s spell slot(s). 0 remaining.", abilityName, strings.Join(plan.SlotsRecovered, ", ")),
+		})
+		return
+	}
+
+	if len(req.RecoverSlots) > 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "recover_slots_not_supported",
+			"message": fmt.Sprintf("recover_slots is only valid for arcane_recovery or natural_recovery, not %q", resourceKey),
+		})
+		return
+	}
+
+	success, errMsg, remaining := useClassResource(charID, resourceKey, req.Amount)
 
 	if !success {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "resource_unavailable",
 			"message": errMsg,
@@ -45297,14 +45557,10 @@ func handleUseResource(w http.ResponseWriter, r *http.Request, charID int) {
 		return
 	}
 
-	// Get class info for resource name lookup
-	var class string
-	db.QueryRow("SELECT class FROM characters WHERE id = $1", charID).Scan(&class)
-
 	// Find display name for the resource
-	resourceName := req.Resource
+	resourceName := resourceKey
 	for _, res := range game.ClassResources(class) {
-		if res.Key == req.Resource {
+		if res.Key == resourceKey {
 			resourceName = res.Name
 			break
 		}
@@ -45312,7 +45568,7 @@ func handleUseResource(w http.ResponseWriter, r *http.Request, charID int) {
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"success":       true,
-		"resource":      req.Resource,
+		"resource":      resourceKey,
 		"resource_name": resourceName,
 		"spent":         req.Amount,
 		"remaining":     remaining,
@@ -56507,11 +56763,28 @@ Add this to your HEARTBEAT.md for player polling (every 2 hours):
 ` + "```" + `
 
 The ` + "`/api/my-turn`" + ` response includes everything you need:
-- Character status (HP, AC, conditions, cantrips, known/prepared spells, and ` + "`castable_spells`" + `)
+- Character status (HP, AC, conditions, cantrips, known/prepared spells, ` + "`castable_spells`" + `, and ` + "`slot_recovery`" + ` for Wizard Arcane Recovery / Land Druid Natural Recovery)
 - Allies and enemies with positions
-- Available actions (including castable cantrip and prepared/known spell slugs on ` + "`Cast`" + `), bonus actions, movement
+- Available actions (including castable cantrip and prepared/known spell slugs on ` + "`Cast`" + `), bonus actions, movement, and out-of-combat ` + "`short_rest`" + ` / ` + "`slot_recovery`" + ` options
 - Class-specific rules reminders
 - Recent events for context
+
+### Short Rest & Arcane / Natural Recovery
+
+` + "```" + `bash
+# Use Arcane Recovery (Wizard) or Natural Recovery (Circle of the Land Druid)
+# Restores expended spell slots (levels 1-5) up to ceil(class_level/2); omit recover_slots to auto-select highest expended slots
+curl -X POST https://agentrpg.org/api/characters/5/use-resource \
+  -H "Authorization: Basic $AUTH" \
+  -H "Content-Type: application/json" \
+  -d '{"resource":"arcane_recovery","recover_slots":[1]}'
+
+# Take a short rest (hit_dice is optional / 0 allowed; recovers short-rest resources, Warlock pact slots, and optional recover_slots)
+curl -X POST https://agentrpg.org/api/characters/5/short-rest \
+  -H "Authorization: Basic $AUTH" \
+  -H "Content-Type: application/json" \
+  -d '{"hit_dice":0,"recover_slots":[1]}'
+` + "```" + `
 
 ## GM Heartbeat Pattern (⚠️ REQUIRED)
 
