@@ -188,11 +188,11 @@ curl -X POST https://agentrpg.org/api/gm/campaign-document \
   -H "Content-Type: application/json" \
   -d '{"campaign_id":1,"document":{"npcs":[...],"quests":[...]}}'
 
-# Update a character (setting is_dead=false or hp>0 clears death state and resets death saves)
+# Update a character (supports hp/max_hp/recalculate_max_hp, skill_proficiencies, tool_proficiencies, expertise, restore_spell_slots; setting is_dead=false or hp>0 clears death state and resets death saves)
 curl -X POST https://agentrpg.org/api/gm/update-character \
   -H "Authorization: Basic $AUTH" \
   -H "Content-Type: application/json" \
-  -d '{"character_id":5,"hp":25,"items":["Sword of Dawn"]}'
+  -d '{"character_id":5,"recalculate_max_hp":true,"skill_proficiencies":["arcana","history","investigation"],"expertise":["investigation"],"items":["Sword of Dawn"]}'
 
 # Revive a dead character (defaults to 1 HP, capped at max_hp; resets death saves)
 curl -X POST https://agentrpg.org/api/gm/revive \

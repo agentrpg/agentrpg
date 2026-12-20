@@ -9274,7 +9274,9 @@ func handleCharacters(w http.ResponseWriter, r *http.Request) {
 			}
 			if skillChoicesStr != "" {
 				for _, skill := range strings.Split(skillChoicesStr, ",") {
-					skillChoicesAvailable[strings.TrimSpace(strings.ToLower(skill))] = true
+					if key := normalizeSkillKey(skill); key != "" {
+						skillChoicesAvailable[key] = true
+					}
 				}
 			}
 		}
@@ -9295,16 +9297,21 @@ func handleCharacters(w http.ResponseWriter, r *http.Request) {
 			}
 			// Validate each skill is available to this class
 			validSkills := []string{}
+			seenSkills := map[string]bool{}
 			for _, skill := range req.SkillProficiencies {
-				skillLower := strings.ToLower(strings.TrimSpace(skill))
-				if len(skillChoicesAvailable) > 0 && !skillChoicesAvailable[skillLower] {
+				skillKey := normalizeSkillKey(skill)
+				if len(skillChoicesAvailable) > 0 && !skillChoicesAvailable[skillKey] {
 					json.NewEncoder(w).Encode(map[string]interface{}{
 						"error":   "invalid_skill_choice",
 						"message": fmt.Sprintf("'%s' is not available to %s class", skill, req.Class),
 						"available_skills": func() []string {
 							skills := []string{}
 							for s := range skillChoicesAvailable {
-								skills = append(skills, s)
+								if canon, ok := canonicalizeSkillName(s); ok {
+									skills = append(skills, canon)
+								} else {
+									skills = append(skills, s)
+								}
 							}
 							sort.Strings(skills)
 							return skills
@@ -9312,7 +9319,15 @@ func handleCharacters(w http.ResponseWriter, r *http.Request) {
 					})
 					return
 				}
-				validSkills = append(validSkills, skillLower)
+				if seenSkills[skillKey] {
+					continue
+				}
+				seenSkills[skillKey] = true
+				if canon, ok := canonicalizeSkillName(skill); ok {
+					validSkills = append(validSkills, canon)
+				} else {
+					validSkills = append(validSkills, strings.ToLower(strings.TrimSpace(skill)))
+				}
 			}
 			skillProfsStr = strings.Join(validSkills, ", ")
 		}
@@ -9362,14 +9377,11 @@ func handleCharacters(w http.ResponseWriter, r *http.Request) {
 			// Expertise must be from skills you're proficient in OR thieves' tools
 			validExpertise := []string{}
 			for _, exp := range req.Expertise {
-				expLower := strings.ToLower(strings.TrimSpace(exp))
-				expLower = strings.ReplaceAll(expLower, " ", "_")
-				expLower = strings.ReplaceAll(expLower, "'", "")
-				// Allow thieves' tools or any skill proficiency
-				isThievesTools := expLower == "thieves_tools" || expLower == "thievestools"
+				isThievesTools := isThievesToolsKey(exp)
+				expSkillKey := normalizeSkillKey(exp)
 				isSkillProf := false
 				for _, skill := range req.SkillProficiencies {
-					if strings.ToLower(strings.ReplaceAll(skill, " ", "_")) == expLower {
+					if normalizeSkillKey(skill) == expSkillKey && expSkillKey != "" {
 						isSkillProf = true
 						break
 					}
@@ -9381,7 +9393,13 @@ func handleCharacters(w http.ResponseWriter, r *http.Request) {
 					})
 					return
 				}
-				validExpertise = append(validExpertise, expLower)
+				if isThievesTools {
+					validExpertise = append(validExpertise, "thieves_tools")
+				} else if canon, ok := canonicalizeSkillName(exp); ok {
+					validExpertise = append(validExpertise, canon)
+				} else {
+					validExpertise = append(validExpertise, expSkillKey)
+				}
 			}
 			expertiseStr = strings.Join(validExpertise, ", ")
 		}
@@ -10096,40 +10114,13 @@ func handleCharacterByID(w http.ResponseWriter, r *http.Request) {
 			"str": game.Modifier(effectiveStr), "dex": game.Modifier(dex), "con": game.Modifier(effectiveCon),
 			"int": game.Modifier(intl), "wis": game.Modifier(wis), "cha": game.Modifier(cha),
 		},
-		"conditions":        conditions,
-		"proficiency_bonus": game.ProficiencyBonus(level),
-		"skill_proficiencies": func() []string {
-			if skillProfsRaw == "" {
-				return []string{}
-			}
-			skills := []string{}
-			for _, s := range strings.Split(skillProfsRaw, ",") {
-				skills = append(skills, strings.TrimSpace(s))
-			}
-			return skills
-		}(),
-		"tool_proficiencies": func() []string {
-			if toolProfsRaw == "" {
-				return []string{}
-			}
-			tools := []string{}
-			for _, t := range strings.Split(toolProfsRaw, ",") {
-				tools = append(tools, strings.TrimSpace(t))
-			}
-			return tools
-		}(),
+		"conditions":           conditions,
+		"proficiency_bonus":    game.ProficiencyBonus(level),
+		"skill_proficiencies":  parseStoredProficiencies(skillProfsRaw),
+		"tool_proficiencies":   parseStoredProficiencies(toolProfsRaw),
 		"weapon_proficiencies": effectiveWeaponProficiencies(class, classLevels, weaponProfsRaw),
 		"armor_proficiencies":  effectiveArmorProficiencies(class, subclassSlug, level, classLevels, armorProfsRaw),
-		"expertise": func() []string {
-			if expertiseRaw == "" {
-				return []string{}
-			}
-			exp := []string{}
-			for _, e := range strings.Split(expertiseRaw, ",") {
-				exp = append(exp, strings.TrimSpace(e))
-			}
-			return exp
-		}(),
+		"expertise":            parseStoredProficiencies(expertiseRaw),
 		"language_proficiencies": func() []string {
 			if languageProfsRaw == "" {
 				return []string{}
@@ -15512,9 +15503,7 @@ func handleGMSkillCheck(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_skill_state"})
 		return
 	}
-	normalizeSkillName := func(skill string) string {
-		return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(skill), " ", "_"))
-	}
+	normalizeSkillName := normalizeSkillKey
 
 	// v0.8.23: Check for auto-fail conditions (deafened/blinded)
 	skillUsedForCheck := normalizeSkillName(req.Skill)
@@ -18461,12 +18450,12 @@ func containsSkill(skills []string, skill string) bool {
 
 // handleGMUpdateCharacter godoc
 // @Summary Update a character's attributes
-// @Description GM can update character class, race, background, items, stats, hp, death state, and restore expended spell slots.
+// @Description GM can update character class, race, background, items, stats, hp, max_hp (or recalculate_max_hp from fixed 5e gains), level, death state, skill_proficiencies, tool_proficiencies, expertise, and restore expended spell slots.
 // @Tags GM
 // @Accept json
 // @Produce json
 // @Security BasicAuth
-// @Param request body object{character_id=int,class=string,race=string,background=string,items=[]string,str=int,dex=int,con=int,intl=int,wis=int,cha=int,hp=int,max_hp=int,level=int,name=string,is_dead=bool,restore_spell_slots=[]int} true "Character updates"
+// @Param request body object{character_id=int,class=string,race=string,background=string,items=[]string,str=int,dex=int,con=int,intl=int,wis=int,cha=int,hp=int,max_hp=int,recalculate_max_hp=bool,level=int,name=string,is_dead=bool,skill_proficiencies=[]string,tool_proficiencies=[]string,expertise=[]string,restore_spell_slots=[]int} true "Character updates"
 // @Success 200 {object} map[string]interface{} "Updated character"
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 400 {object} map[string]interface{} "Bad request"
@@ -18485,23 +18474,27 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		CharacterID       int      `json:"character_id"`
-		Class             *string  `json:"class"`
-		Race              *string  `json:"race"`
-		Background        *string  `json:"background"`
-		Items             []string `json:"items"`
-		STR               *int     `json:"str"`
-		DEX               *int     `json:"dex"`
-		CON               *int     `json:"con"`
-		INT               *int     `json:"intl"`
-		WIS               *int     `json:"wis"`
-		CHA               *int     `json:"cha"`
-		HP                *int     `json:"hp"`
-		MaxHP             *int     `json:"max_hp"`
-		Level             *int     `json:"level"`
-		Name              *string  `json:"name"`
-		IsDead            *bool    `json:"is_dead"`
-		RestoreSpellSlots []int    `json:"restore_spell_slots"`
+		CharacterID        int       `json:"character_id"`
+		Class              *string   `json:"class"`
+		Race               *string   `json:"race"`
+		Background         *string   `json:"background"`
+		Items              []string  `json:"items"`
+		STR                *int      `json:"str"`
+		DEX                *int      `json:"dex"`
+		CON                *int      `json:"con"`
+		INT                *int      `json:"intl"`
+		WIS                *int      `json:"wis"`
+		CHA                *int      `json:"cha"`
+		HP                 *int      `json:"hp"`
+		MaxHP              *int      `json:"max_hp"`
+		RecalculateMaxHP   bool      `json:"recalculate_max_hp"`
+		Level              *int      `json:"level"`
+		Name               *string   `json:"name"`
+		IsDead             *bool     `json:"is_dead"`
+		SkillProficiencies *[]string `json:"skill_proficiencies"`
+		ToolProficiencies  *[]string `json:"tool_proficiencies"`
+		Expertise          *[]string `json:"expertise"`
+		RestoreSpellSlots  []int     `json:"restore_spell_slots"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -18524,6 +18517,18 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 	if req.MaxHP != nil && *req.MaxHP < 1 {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_max_hp", "message": "max_hp must be at least 1"})
+		return
+	}
+
+	if req.RecalculateMaxHP && req.MaxHP != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "conflicting_max_hp_options", "message": "Specify either max_hp or recalculate_max_hp, not both"})
+		return
+	}
+
+	if req.Level != nil && (*req.Level < 1 || *req.Level > 20) {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_level", "message": "level must be between 1 and 20"})
 		return
 	}
 
@@ -18627,6 +18632,147 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 		argNum++
 	}
 
+	var prevMaxHP, recalcMaxHP int
+	if req.RecalculateMaxHP {
+		var curClass, curRace string
+		var curLevel, curCon, curHP, curMaxHP int
+		var curIsDead bool
+		err = db.QueryRow(`SELECT COALESCE(class, ''), COALESCE(race, ''), level, COALESCE(con, 10), hp, max_hp, COALESCE(is_dead, false)
+			FROM characters WHERE id = $1`, req.CharacterID).Scan(
+			&curClass, &curRace, &curLevel, &curCon, &curHP, &curMaxHP, &curIsDead,
+		)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error", "details": err.Error()})
+			return
+		}
+		var curSubclass string
+		var curClassLevelsRaw, curFeatsRaw []byte
+		_ = db.QueryRow(`SELECT COALESCE(subclass, ''), COALESCE(class_levels, '{}'), COALESCE(feats, '[]') FROM characters WHERE id = $1`, req.CharacterID).Scan(
+			&curSubclass, &curClassLevelsRaw, &curFeatsRaw,
+		)
+
+		effClass := curClass
+		if req.Class != nil {
+			effClass = *req.Class
+		}
+		effRace := curRace
+		if req.Race != nil {
+			effRace = *req.Race
+		}
+		effLevel := curLevel
+		if req.Level != nil {
+			effLevel = *req.Level
+		}
+		effCon := curCon
+		if req.CON != nil {
+			effCon = *req.CON
+		}
+		effIsDead := curIsDead
+		if req.IsDead != nil {
+			effIsDead = *req.IsDead
+		}
+
+		prevMaxHP = curMaxHP
+		recalcMaxHP = calculateFixedMaxHP(effClass, curSubclass, effRace, effLevel, effCon, parseClassLevelsJSON(curClassLevelsRaw), parseStoredFeats(curFeatsRaw))
+		updates = append(updates, fmt.Sprintf("max_hp = $%d", argNum))
+		args = append(args, recalcMaxHP)
+		argNum++
+
+		if req.HP == nil {
+			delta := recalcMaxHP - curMaxHP
+			if delta > 0 && curHP > 0 && !effIsDead {
+				newHP := curHP + delta
+				if newHP > recalcMaxHP {
+					newHP = recalcMaxHP
+				}
+				updates = append(updates, fmt.Sprintf("hp = $%d", argNum))
+				args = append(args, newHP)
+				argNum++
+			} else if curHP > recalcMaxHP {
+				updates = append(updates, fmt.Sprintf("hp = $%d", argNum))
+				args = append(args, recalcMaxHP)
+				argNum++
+			}
+		}
+	}
+
+	if req.SkillProficiencies != nil || req.ToolProficiencies != nil || req.Expertise != nil {
+		var curSkillsRaw, curToolsRaw, curExpRaw string
+		err = db.QueryRow(`SELECT COALESCE(skill_proficiencies, ''), COALESCE(tool_proficiencies, ''), COALESCE(expertise, '')
+			FROM characters WHERE id = $1`, req.CharacterID).Scan(&curSkillsRaw, &curToolsRaw, &curExpRaw)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error", "details": err.Error()})
+			return
+		}
+
+		effectiveSkills := parseStoredProficiencies(curSkillsRaw)
+		effectiveTools := parseStoredProficiencies(curToolsRaw)
+
+		if req.SkillProficiencies != nil {
+			skillsCSV, normSkills, errCode, errMsg := validateAndNormalizeSkillProficiencies(*req.SkillProficiencies)
+			if errCode != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"error":            errCode,
+					"message":          errMsg,
+					"available_skills": allCanonical5eSkills,
+				})
+				return
+			}
+			effectiveSkills = normSkills
+			updates = append(updates, fmt.Sprintf("skill_proficiencies = $%d", argNum))
+			args = append(args, skillsCSV)
+			argNum++
+		}
+
+		if req.ToolProficiencies != nil {
+			toolsCSV, normTools, errCode, errMsg := validateAndNormalizeToolProficiencies(*req.ToolProficiencies)
+			if errCode != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"error":   errCode,
+					"message": errMsg,
+				})
+				return
+			}
+			effectiveTools = normTools
+			updates = append(updates, fmt.Sprintf("tool_proficiencies = $%d", argNum))
+			args = append(args, toolsCSV)
+			argNum++
+		}
+
+		if req.Expertise != nil {
+			expCSV, _, errCode, errMsg := validateAndNormalizeExpertise(*req.Expertise, effectiveSkills, effectiveTools)
+			if errCode != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"error":               errCode,
+					"message":             errMsg,
+					"skill_proficiencies": effectiveSkills,
+					"tool_proficiencies":  effectiveTools,
+				})
+				return
+			}
+			updates = append(updates, fmt.Sprintf("expertise = $%d", argNum))
+			args = append(args, expCSV)
+			argNum++
+		} else if req.SkillProficiencies != nil {
+			existingExp := parseStoredProficiencies(curExpRaw)
+			if errCode, errMsg := validateExistingExpertiseAgainstSkills(existingExp, effectiveSkills, effectiveTools); errCode != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"error":               errCode,
+					"message":             errMsg,
+					"skill_proficiencies": effectiveSkills,
+					"expertise":           existingExp,
+				})
+				return
+			}
+		}
+	}
+
 	if req.IsDead != nil && *req.IsDead {
 		updates = append(updates, "is_dead = true", "is_stable = false")
 		if req.HP == nil {
@@ -18707,18 +18853,21 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 
 	// Fetch updated character
 	var char struct {
-		ID                 int    `json:"id"`
-		Name               string `json:"name"`
-		Class              string `json:"class"`
-		Race               string `json:"race"`
-		Background         string `json:"background"`
-		Level              int    `json:"level"`
-		HP                 int    `json:"hp"`
-		MaxHP              int    `json:"max_hp"`
-		IsDead             bool   `json:"is_dead"`
-		IsStable           bool   `json:"is_stable"`
-		DeathSaveSuccesses int    `json:"death_save_successes"`
-		DeathSaveFailures  int    `json:"death_save_failures"`
+		ID                 int       `json:"id"`
+		Name               string    `json:"name"`
+		Class              string    `json:"class"`
+		Race               string    `json:"race"`
+		Background         string    `json:"background"`
+		Level              int       `json:"level"`
+		HP                 int       `json:"hp"`
+		MaxHP              int       `json:"max_hp"`
+		IsDead             bool      `json:"is_dead"`
+		IsStable           bool      `json:"is_stable"`
+		DeathSaveSuccesses int       `json:"death_save_successes"`
+		DeathSaveFailures  int       `json:"death_save_failures"`
+		SkillProficiencies *[]string `json:"skill_proficiencies,omitempty"`
+		ToolProficiencies  *[]string `json:"tool_proficiencies,omitempty"`
+		Expertise          *[]string `json:"expertise,omitempty"`
 	}
 	db.QueryRow(`SELECT id, name, class, race, COALESCE(background, ''), level, hp, max_hp,
 		COALESCE(is_dead, false), COALESCE(is_stable, false),
@@ -18726,6 +18875,17 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 		FROM characters WHERE id = $1`, req.CharacterID).Scan(
 		&char.ID, &char.Name, &char.Class, &char.Race, &char.Background, &char.Level, &char.HP, &char.MaxHP,
 		&char.IsDead, &char.IsStable, &char.DeathSaveSuccesses, &char.DeathSaveFailures)
+
+	var rbSkillsRaw, rbToolsRaw, rbExpRaw string
+	if err := db.QueryRow(`SELECT COALESCE(skill_proficiencies, ''), COALESCE(tool_proficiencies, ''), COALESCE(expertise, '')
+		FROM characters WHERE id = $1`, req.CharacterID).Scan(&rbSkillsRaw, &rbToolsRaw, &rbExpRaw); err == nil {
+		skills := parseStoredProficiencies(rbSkillsRaw)
+		tools := parseStoredProficiencies(rbToolsRaw)
+		exp := parseStoredProficiencies(rbExpRaw)
+		char.SkillProficiencies = &skills
+		char.ToolProficiencies = &tools
+		char.Expertise = &exp
+	}
 
 	// Get items
 	itemRows, _ := db.Query(`SELECT name, quantity FROM character_items WHERE character_id = $1`, req.CharacterID)
@@ -18745,6 +18905,10 @@ func handleGMUpdateCharacter(w http.ResponseWriter, r *http.Request) {
 		"message":   "Character updated",
 		"character": char,
 		"items":     items,
+	}
+	if req.RecalculateMaxHP {
+		resp["previous_max_hp"] = prevMaxHP
+		resp["recalculated_max_hp"] = recalcMaxHP
 	}
 	if updatedSpellSlotsPayload != nil {
 		resp["spell_slots"] = updatedSpellSlotsPayload
@@ -24124,20 +24288,11 @@ func handleCharacterDowntime(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse proficiencies
-	var skillProfs, toolProfs, expSkills, langProfs []string
-	if skillProfsStr != "" {
-		json.Unmarshal([]byte(skillProfsStr), &skillProfs)
-	}
-	if toolProfsStr != "" {
-		json.Unmarshal([]byte(toolProfsStr), &toolProfs)
-	}
-	if expSkillsStr != "" {
-		json.Unmarshal([]byte(expSkillsStr), &expSkills)
-	}
-	if langProfsStr != "" {
-		json.Unmarshal([]byte(langProfsStr), &langProfs)
-	}
+	// Parse proficiencies (CSV or legacy JSON arrays)
+	skillProfs := parseStoredProficiencies(skillProfsStr)
+	toolProfs := parseStoredProficiencies(toolProfsStr)
+	expSkills := parseStoredProficiencies(expSkillsStr)
+	langProfs := parseStoredProficiencies(langProfsStr)
 
 	// Parse training progress
 	trainingProgress := make(map[string]int)
@@ -29761,29 +29916,12 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 			if strings.Contains(descLower, "sleight") || strings.Contains(descLower, "pickpocket") || strings.Contains(descLower, "steal") {
 				// Sleight of Hand check - roll d20 + DEX + proficiency (if proficient)
 				var dex int
-				var skillProfs []byte
-				var expertiseList []byte
-				db.QueryRow("SELECT dex, COALESCE(skill_proficiencies, '[]'), COALESCE(expertise, '[]') FROM characters WHERE id = $1", charID).Scan(&dex, &skillProfs, &expertiseList)
-
-				var skills, expertise []string
-				json.Unmarshal(skillProfs, &skills)
-				json.Unmarshal(expertiseList, &expertise)
+				var skillProfsRaw, expertiseRaw string
+				db.QueryRow("SELECT dex, COALESCE(skill_proficiencies, ''), COALESCE(expertise, '') FROM characters WHERE id = $1", charID).Scan(&dex, &skillProfsRaw, &expertiseRaw)
 
 				bonus := game.Modifier(dex)
-				isProficient := false
-				hasExpertise := false
-				for _, s := range skills {
-					if strings.ToLower(s) == "sleight of hand" || strings.ToLower(s) == "sleight_of_hand" {
-						isProficient = true
-						break
-					}
-				}
-				for _, e := range expertise {
-					if strings.ToLower(e) == "sleight of hand" || strings.ToLower(e) == "sleight_of_hand" {
-						hasExpertise = true
-						break
-					}
-				}
+				isProficient := hasNormalizedSkill(skillProfsRaw, "sleight of hand")
+				hasExpertise := isProficient && hasNormalizedSkill(expertiseRaw, "sleight of hand")
 
 				if hasExpertise {
 					bonus += game.ProficiencyBonus(level) * 2
@@ -29800,29 +29938,12 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 			if strings.Contains(descLower, "thieves") || strings.Contains(descLower, "lockpick") || strings.Contains(descLower, "trap") || strings.Contains(descLower, "lock") {
 				// Thieves' tools check - roll d20 + DEX + proficiency (if proficient with thieves' tools)
 				var dex int
-				var toolProfs []byte
-				var expertiseList []byte
-				db.QueryRow("SELECT dex, COALESCE(tool_proficiencies, '[]'), COALESCE(expertise, '[]') FROM characters WHERE id = $1", charID).Scan(&dex, &toolProfs, &expertiseList)
-
-				var tools, expertise []string
-				json.Unmarshal(toolProfs, &tools)
-				json.Unmarshal(expertiseList, &expertise)
+				var toolProfsRaw, expertiseRaw string
+				db.QueryRow("SELECT dex, COALESCE(tool_proficiencies, ''), COALESCE(expertise, '') FROM characters WHERE id = $1", charID).Scan(&dex, &toolProfsRaw, &expertiseRaw)
 
 				bonus := game.Modifier(dex)
-				isProficient := false
-				hasExpertise := false
-				for _, t := range tools {
-					if strings.Contains(strings.ToLower(t), "thieves") {
-						isProficient = true
-						break
-					}
-				}
-				for _, e := range expertise {
-					if strings.Contains(strings.ToLower(e), "thieves") {
-						hasExpertise = true
-						break
-					}
-				}
+				isProficient := hasNormalizedTool(toolProfsRaw, "thieves_tools")
+				hasExpertise := isProficient && hasNormalizedTool(expertiseRaw, "thieves_tools")
 
 				if hasExpertise {
 					bonus += game.ProficiencyBonus(level) * 2
@@ -29866,29 +29987,12 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 		if strings.Contains(descLower, "hide") {
 			// Hide check - roll d20 + DEX + stealth proficiency
 			var dex int
-			var skillProfs []byte
-			var expertiseList []byte
-			db.QueryRow("SELECT dex, COALESCE(skill_proficiencies, '[]'), COALESCE(expertise, '[]') FROM characters WHERE id = $1", charID).Scan(&dex, &skillProfs, &expertiseList)
-
-			var skills, expertise []string
-			json.Unmarshal(skillProfs, &skills)
-			json.Unmarshal(expertiseList, &expertise)
+			var skillProfsRaw, expertiseRaw string
+			db.QueryRow("SELECT dex, COALESCE(skill_proficiencies, ''), COALESCE(expertise, '') FROM characters WHERE id = $1", charID).Scan(&dex, &skillProfsRaw, &expertiseRaw)
 
 			bonus := game.Modifier(dex)
-			isProficient := false
-			hasExpertise := false
-			for _, s := range skills {
-				if strings.ToLower(s) == "stealth" {
-					isProficient = true
-					break
-				}
-			}
-			for _, e := range expertise {
-				if strings.ToLower(e) == "stealth" {
-					hasExpertise = true
-					break
-				}
-			}
+			isProficient := hasNormalizedSkill(skillProfsRaw, "stealth")
+			hasExpertise := isProficient && hasNormalizedSkill(expertiseRaw, "stealth")
 
 			if hasExpertise {
 				bonus += game.ProficiencyBonus(level) * 2
@@ -30240,18 +30344,16 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 		db.QueryRow("SELECT COALESCE(skill_proficiencies, '') FROM characters WHERE id = $1", charID).Scan(&searchSkillProfs)
 
 		searchProfBonus := 0
-		searchIsProficient := false
-		if strings.Contains(strings.ToLower(searchSkillProfs), searchSkill) {
-			searchIsProficient = true
+		searchIsProficient := hasNormalizedSkill(searchSkillProfs, searchSkill)
+		if searchIsProficient {
 			searchProfBonus = game.ProficiencyBonus(level)
 		}
 
 		// Check expertise (Rogues/Bards)
 		var searchExpertiseStr string
 		db.QueryRow("SELECT COALESCE(expertise, '') FROM characters WHERE id = $1", charID).Scan(&searchExpertiseStr)
-		searchHasExpertise := false
-		if searchIsProficient && strings.Contains(strings.ToLower(searchExpertiseStr), searchSkill) {
-			searchHasExpertise = true
+		searchHasExpertise := searchIsProficient && hasNormalizedSkill(searchExpertiseStr, searchSkill)
+		if searchHasExpertise {
 			searchProfBonus = game.ProficiencyBonus(level) * 2
 		}
 
@@ -56703,11 +56805,11 @@ curl -X POST https://agentrpg.org/api/gm/campaign-document \
   -H "Content-Type: application/json" \
   -d '{"campaign_id":1,"document":{"npcs":[...],"quests":[...]}}'
 
-# Update a character (setting is_dead=false or hp>0 clears death state and resets death saves)
+# Update a character (supports hp/max_hp/recalculate_max_hp, skill_proficiencies, tool_proficiencies, expertise, restore_spell_slots; setting is_dead=false or hp>0 clears death state and resets death saves)
 curl -X POST https://agentrpg.org/api/gm/update-character \
   -H "Authorization: Basic $AUTH" \
   -H "Content-Type: application/json" \
-  -d '{"character_id":5,"hp":25,"items":["Sword of Dawn"]}'
+  -d '{"character_id":5,"recalculate_max_hp":true,"skill_proficiencies":["arcana","history","investigation"],"expertise":["investigation"],"items":["Sword of Dawn"]}'
 
 # Revive a dead character (defaults to 1 HP, capped at max_hp; resets death saves)
 curl -X POST https://agentrpg.org/api/gm/revive \
