@@ -5138,27 +5138,40 @@ func autoAdvanceCombat(campaignID int, campaignName string, round int, turnIndex
 		ID         int    `json:"id"`
 		Name       string `json:"name"`
 		Initiative int    `json:"initiative"`
+		IsMonster  bool   `json:"is_monster"`
 	}
 	var entries []InitEntry
-	json.Unmarshal(turnOrderJSON, &entries)
+	if err := json.Unmarshal(turnOrderJSON, &entries); err != nil {
+		return 0
+	}
 
 	if len(entries) == 0 || turnIndex < 0 || turnIndex >= len(entries) {
 		return 0
 	}
 
-	skippedName := entries[turnIndex].Name
-	skippedID := entries[turnIndex].ID
+	if shouldPauseAutoAdvanceCombat(campaignID, len(entries)) {
+		return 0
+	}
+
+	hasEligibleCombatant := false
+	for _, entry := range entries {
+		if entry.ID < 0 || entry.IsMonster || !combatCharacterIsDead(entry.ID) {
+			hasEligibleCombatant = true
+			break
+		}
+	}
+	if !hasEligibleCombatant {
+		return 0
+	}
+
+	skippedEntry := entries[turnIndex]
+	skippedName := skippedEntry.Name
+	skippedID := skippedEntry.ID
+	skippedIsMonster := skippedEntry.IsMonster || skippedID <= 0
 	elapsedMinutes := int(elapsed.Minutes())
 
-	log.Printf("Auto-advance: Skipping %s's turn in %s (inactive %d min)", skippedName, campaignName, elapsedMinutes)
-
-	// Record the auto-skip as an action
-	db.Exec(`
-		INSERT INTO actions (lobby_id, character_id, action_type, description, result)
-		VALUES ($1, $2, 'turn_auto_skipped', 'Turn automatically skipped due to 4h+ timeout (system)', $3)
-	`, campaignID, skippedID, fmt.Sprintf("Inactive for %d minutes. Auto-skipped by system.", elapsedMinutes))
-
 	// Advance turn
+	oldTurnIndex := turnIndex
 	turnIndex++
 	ids := make([]int, len(entries))
 	for i, entry := range entries {
@@ -5168,27 +5181,53 @@ func autoAdvanceCombat(campaignID int, campaignName string, round int, turnIndex
 	turnIndex, wraps = nextLivingCombatTurn(turnIndex, ids, combatCharacterIsDead)
 	round += wraps
 	newRound := wraps > 0
+
+	// Atomically advance only if the exact turn we inspected is still current.
+	advanced, err := advanceCombatSkipIfCurrent(campaignID, oldTurnIndex, turnIndex, round, turnStartedAt.Time)
+	if err != nil || !advanced {
+		return 0
+	}
+
+	log.Printf("Auto-advance: Skipping %s's turn in %s (inactive %d min)", skippedName, campaignName, elapsedMinutes)
+
 	if newRound {
 		// Reset reactions for all characters (start of new round)
 		db.Exec(`UPDATE characters SET reaction_used = false WHERE lobby_id = $1`, campaignID)
 	}
 
-	db.Exec("UPDATE combat_state SET current_turn_index = $1, round_number = $2, turn_started_at = NOW() WHERE lobby_id = $3", turnIndex, round, campaignID)
+	// Record the auto-skip as an action. Monsters use negative combatant IDs
+	// which do not exist in characters(id), so store character_id = NULL.
+	var actionCharID interface{}
+	skipDesc := "Turn automatically skipped due to 4h+ timeout (system)"
+	if skippedIsMonster {
+		actionCharID = nil
+		skipDesc = fmt.Sprintf("Monster turn (%s) automatically skipped due to 4h+ timeout (system)", skippedName)
+	} else {
+		actionCharID = skippedID
+	}
+	if _, err := db.Exec(`
+		INSERT INTO actions (lobby_id, character_id, action_type, description, result)
+		VALUES ($1, $2, 'turn_auto_skipped', $3, $4)
+	`, campaignID, actionCharID, skipDesc, fmt.Sprintf("Inactive for %d minutes. Auto-skipped by system.", elapsedMinutes)); err != nil {
+		log.Printf("Auto-advance: failed to record turn_auto_skipped for %s in %s: %v", skippedName, campaignName, err)
+	}
 
-	// Reset action economy for the new active character
-	if turnIndex < len(entries) {
-		newActiveID := entries[turnIndex].ID
-		var race string
-		db.QueryRow("SELECT race FROM characters WHERE id = $1", newActiveID).Scan(&race)
-		speed := getMovementSpeed(race)
-		db.Exec(`
-			UPDATE characters 
-			SET action_used = false, bonus_action_used = false, 
-			    movement_remaining = $1, reaction_used = false,
-			    attacks_remaining = 0
-			WHERE id = $2
-		`, speed, newActiveID)
-		clearTurnStartConditions(newActiveID)
+	// Reset action economy for the new active player character
+	if turnIndex >= 0 && turnIndex < len(entries) {
+		newActive := entries[turnIndex]
+		if !newActive.IsMonster && newActive.ID > 0 {
+			var race string
+			db.QueryRow("SELECT race FROM characters WHERE id = $1", newActive.ID).Scan(&race)
+			speed := getMovementSpeed(race)
+			db.Exec(`
+				UPDATE characters
+				SET action_used = false, bonus_action_used = false,
+				    movement_remaining = $1, reaction_used = false,
+				    attacks_remaining = 0
+				WHERE id = $2
+			`, speed, newActive.ID)
+			clearTurnStartConditions(newActive.ID)
+		}
 	}
 
 	if newRound {
@@ -7511,6 +7550,17 @@ func handleCampaignStart(w http.ResponseWriter, r *http.Request, campaignID int)
 // @Router /campaigns/{id}/feed [get]
 func handleCampaignFeed(w http.ResponseWriter, r *http.Request, campaignID int) {
 	since := r.URL.Query().Get("since")
+	if since != "" {
+		if _, err := time.Parse(time.RFC3339Nano, since); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   "invalid_since",
+				"message": "since must be a valid RFC3339 timestamp (e.g. 2026-12-20T00:00:00Z)",
+			})
+			return
+		}
+	}
 
 	query := "SELECT id, COALESCE(character_id, 0), COALESCE(action_type, ''), COALESCE(description, ''), COALESCE(result, ''), created_at FROM actions WHERE lobby_id = $1"
 	args := []interface{}{campaignID}
@@ -14086,39 +14136,12 @@ func handleGMStatus(w http.ResponseWriter, r *http.Request) {
 		`, campaignID).Scan(&recentPlayerCount)
 
 		// Count actions since last combat ended (or since campaign start)
-		var actionsSinceCombat int
-		db.QueryRow(`
-			SELECT COUNT(*) FROM actions 
-			WHERE lobby_id = $1 
-			AND action_type NOT IN ('poll', 'joined', 'following', 'narration')
-			AND created_at > COALESCE(
-				(SELECT MAX(created_at) FROM actions WHERE lobby_id = $1 AND action_type = 'combat_end'),
-				(SELECT created_at FROM lobbies WHERE id = $1)
-			)
-		`, campaignID).Scan(&actionsSinceCombat)
+		actionsSinceCombat := countActionsSinceLastCombat(campaignID)
 
 		// Recommend combat only if 3+ players active in last 4 hours AND 5+ actions
 		if activePlayerCount >= 3 && actionsSinceCombat >= 5 {
 			response["battle_recommended"] = true
-			response["battle_guidance"] = map[string]interface{}{
-				"reason": fmt.Sprintf("%d players active in last 4 hours, %d actions since last combat — time to raise the stakes!", activePlayerCount, actionsSinceCombat),
-				"suggestions": []string{
-					"Introduce a threat that blocks their path forward",
-					"Have something attack while they're exploring/talking",
-					"A previously-hinted danger finally arrives",
-					"An NPC or environmental trigger forces confrontation",
-					"The whisper-scream in the stacks finds them",
-				},
-				"how_to_start_combat": map[string]interface{}{
-					"endpoint": "POST /api/campaigns/{id}/combat/start",
-					"steps": []string{
-						"1. Narrate the threat appearing (POST /api/gm/narrate)",
-						"2. Add monsters (POST /api/gm/add-monster with monster_slug and count)",
-						"3. Start combat (POST /api/campaigns/{id}/combat/start)",
-						"4. The system rolls initiative automatically",
-					},
-				},
-			}
+			response["battle_guidance"] = buildBattleGuidance(campaignID, activePlayerCount, actionsSinceCombat)
 			gmTasks = append(gmTasks, "⚔️ Battle recommended! 3+ players active, consider introducing combat.")
 		} else if recentPlayerCount < 3 && recentPlayerCount > 0 {
 			// Dormancy mode: fewer than 3 players active in 12 hours
@@ -41839,6 +41862,26 @@ func handleCombatStart(w http.ResponseWriter, r *http.Request, campaignID int) {
 	}
 	defer rows.Close()
 
+	type combatStartChar struct {
+		id        int
+		name      string
+		dex       int
+		initBonus int
+		class     string
+		level     int
+		cha       int
+		subclass  sql.NullString
+	}
+	chars := []combatStartChar{}
+	for rows.Next() {
+		var ch combatStartChar
+		if err := rows.Scan(&ch.id, &ch.name, &ch.dex, &ch.initBonus, &ch.class, &ch.level, &ch.cha, &ch.subclass); err != nil {
+			continue
+		}
+		chars = append(chars, ch)
+	}
+	rows.Close()
+
 	type InitEntry struct {
 		ID                   int    `json:"id"`
 		Name                 string `json:"name"`
@@ -41856,11 +41899,8 @@ func handleCombatStart(w http.ResponseWriter, r *http.Request, campaignID int) {
 		DexScore   int
 	}{}
 
-	for rows.Next() {
-		var id, dex, initBonus, level, cha int
-		var name, class string
-		var subclass sql.NullString
-		rows.Scan(&id, &name, &dex, &initBonus, &class, &level, &cha, &subclass)
+	for _, ch := range chars {
+		id, name, dex, initBonus, class, level, subclass := ch.id, ch.name, ch.dex, ch.initBonus, ch.class, ch.level, ch.subclass
 
 		classLower := strings.ToLower(class)
 		dexMod := game.Modifier(dex)
@@ -41949,6 +41989,15 @@ func handleCombatStart(w http.ResponseWriter, r *http.Request, campaignID int) {
 		capstoneNotes = append(capstoneNotes, fmt.Sprintf("🗡️ %s: Thief's Reflexes grants a second turn at initiative %d (normal: %d)", thief.Name, extraInit, thief.Initiative))
 	}
 
+	if len(entries) == 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "no_characters_in_campaign",
+			"message": "Cannot start combat with no characters in the campaign",
+		})
+		return
+	}
+
 	// Sort by initiative (highest first), then by DEX (highest first)
 	sort.Slice(entries, func(i, j int) bool {
 		if entries[i].Initiative != entries[j].Initiative {
@@ -41961,9 +42010,9 @@ func handleCombatStart(w http.ResponseWriter, r *http.Request, campaignID int) {
 	turnOrderJSON, _ := json.Marshal(entries)
 	db.Exec(`
 		INSERT INTO combat_state (lobby_id, round_number, current_turn_index, turn_order, active, turn_started_at)
-		VALUES ($1, 1, 0, $2, true, NOW())
+		VALUES ($1, 1, 0, $2, true, CURRENT_TIMESTAMP)
 		ON CONFLICT (lobby_id) DO UPDATE SET
-			round_number = 1, current_turn_index = 0, turn_order = $2, active = true, turn_started_at = NOW()
+			round_number = 1, current_turn_index = 0, turn_order = $2, active = true, turn_started_at = CURRENT_TIMESTAMP
 	`, campaignID, turnOrderJSON)
 
 	// Reset action economy for all characters (reactions, actions, bonus actions, movement)
@@ -42074,10 +42123,17 @@ func handleCombatEnd(w http.ResponseWriter, r *http.Request, campaignID int) {
 		return
 	}
 
+	var wasActive bool
+	db.QueryRow("SELECT COALESCE(active, false) FROM combat_state WHERE lobby_id = $1", campaignID).Scan(&wasActive)
+
 	if err := clearCombatInitiative(campaignID); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "combat_end_failed"})
 		return
+	}
+
+	if wasActive {
+		recordCombatEndAction(campaignID, "Combat ended by GM")
 	}
 
 	// Clear temporary combat conditions and reset action economy
@@ -43110,6 +43166,7 @@ func handleCombatRemove(w http.ResponseWriter, r *http.Request, campaignID int) 
 			json.NewEncoder(w).Encode(map[string]interface{}{"error": "combat_end_failed"})
 			return
 		}
+		recordCombatEndAction(campaignID, fmt.Sprintf("All combatants removed (%s removed last); combat ended", removed.Name))
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"success":      true,
 			"removed":      removed.Name,
