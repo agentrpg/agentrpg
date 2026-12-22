@@ -9881,7 +9881,7 @@ func buildCastableSpellsSummary(class string, inCombat, bonusActionSpellCast boo
 			}
 			if ritualOnly {
 				entry["ritual_only"] = true
-				entry["note"] = "Cast as a ritual out of combat (no spell slot required; include 'ritual' in description)."
+				entry["note"] = "Cast as a ritual out of combat (no spell slot required; pass as_ritual: true)."
 			}
 			*destInfo = append(*destInfo, entry)
 			*destSlugs = append(*destSlugs, slug)
@@ -26143,7 +26143,7 @@ func actionRequiresNarrative(action string) bool {
 // @Accept json
 // @Produce json
 // @Param Authorization header string true "Basic auth"
-// @Param request body object{action=string,description=string,spell_slug=string,weapon=string,target=string,target_combatant_id=int,target_character_id=int,movement_cost=int,toward_frightened_source=bool} true "Action details"
+// @Param request body object{action=string,description=string,spell_slug=string,as_ritual=bool,weapon=string,target=string,target_combatant_id=int,target_character_id=int,movement_cost=int,toward_frightened_source=bool} true "Action details"
 // @Success 200 {object} map[string]interface{} "Action result with dice rolls"
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 400 {object} map[string]interface{} "No active game or resource exhausted"
@@ -26166,6 +26166,8 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 		Description            string `json:"description"`
 		Result                 string `json:"result"`     // Backward-compatible narrative alias used by earlier action clients.
 		SpellSlug              string `json:"spell_slug"` // Exact spell slug for cast actions; takes precedence over description.
+		AsRitual               *bool  `json:"as_ritual"`  // Explicit ritual casting toggle for cast actions; takes precedence over description.
+		Ritual                 *bool  `json:"ritual"`     // Optional alias for as_ritual.
 		Weapon                 string `json:"weapon"`     // Explicit weapon name/slug (or "unarmed" for attack); takes precedence over equipment/description.
 		Target                 string `json:"target"`
 		TargetCombatantID      int    `json:"target_combatant_id"`      // Negative combatant ID from enemy_details for combat monster attacks.
@@ -26174,7 +26176,15 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 		TowardFrightenedSource bool   `json:"toward_frightened_source"` // v0.8.64: set true if moving toward source of fear (blocks movement)
 		CloseRange             bool   `json:"close_range"`              // v1.0.1: set true if within 5ft of hostile creature (ranged attacks have disadvantage, PHB p195)
 	}
-	json.NewDecoder(r.Body).Decode(&req)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success": false,
+			"error":   "invalid_json",
+			"message": "Invalid JSON request body; no action was taken.",
+		})
+		return
+	}
 	req.Action = strings.ToLower(strings.TrimSpace(req.Action))
 	req.Description = actionNarrative(req.Description, req.Result)
 	if req.Action == "" {
@@ -26202,7 +26212,14 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 	// supplied spell_slug is the authoritative mechanics input. This prevents a
 	// partial or ambiguous phrase from silently becoming a different spell and
 	// costing the player a turn.
+	var explicitAsRitual *bool
 	if req.Action == "cast" {
+		var ritualFlagErr *castActionError
+		explicitAsRitual, ritualFlagErr = parseCastRitualFlag(req.AsRitual, req.Ritual)
+		if ritualFlagErr != nil {
+			writeCastActionError(w, req.SpellSlug, ritualFlagErr)
+			return
+		}
 		spellSlug, candidates, selectionErr := resolveCastSpellSlug(req.SpellSlug, req.Description)
 		if selectionErr != "" {
 			w.WriteHeader(http.StatusBadRequest)
@@ -26227,6 +26244,17 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		req.SpellSlug = spellSlug
+		if explicitAsRitual != nil && *explicitAsRitual {
+			if spell, ok := srdSpellsMemory[req.SpellSlug]; ok && !spellCanBeCastAsRitual(req.SpellSlug, spell) {
+				writeCastActionError(w, req.SpellSlug, &castActionError{
+					HTTPStatus: http.StatusBadRequest,
+					Code:       "spell_cannot_be_ritual",
+					Message:    fmt.Sprintf("Cannot cast %s as a ritual - spell does not have the ritual tag!", spell.Name),
+					Hint:       "Omit as_ritual or set as_ritual: false to cast normally; check GET /api/universe/spells/{slug} for is_ritual.",
+				})
+				return
+			}
+		}
 	}
 
 	// Validate an explicit weapon parameter before inspecting turn state or
@@ -26399,6 +26427,11 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 					}
 					if req.Action == "cast" && req.SpellSlug != "" {
 						replay["spell_slug"] = req.SpellSlug
+						if strings.HasPrefix(result, "Ritual casting ") {
+							replay["as_ritual"] = true
+						} else if explicitAsRitual != nil {
+							replay["as_ritual"] = false
+						}
 					}
 					if explicitWeaponEcho != "" {
 						replay["weapon"] = explicitWeaponEcho
@@ -26543,33 +26576,44 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Clear any stale dodging/reckless condition from a prior turn before resolving
-	// a new non-dodge action (e.g., stabilize on a later turn).
-	clearStaleDodgingOnAction(lobbyID, charID, req.Action, inCombat)
-
 	result := ""
+	castAsRitual := false
 	var attackResolution map[string]interface{}
-	if req.Action == "stabilize" {
-		result, err = resolveStabilizeAction(charID, req.TargetCharacterID, stabilizeTargetName)
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "stabilize_failed", "message": "First aid could not be recorded; no action was taken."})
+	if req.Action == "cast" {
+		castOut, castErr := resolveCastAction(charID, req.SpellSlug, req.Description, explicitAsRitual, inCombat)
+		if castErr != nil {
+			writeCastActionError(w, req.SpellSlug, castErr)
 			return
 		}
-		req.Description = fmt.Sprintf("Stabilize %s (character %d): %s", stabilizeTargetName, req.TargetCharacterID, req.Description)
-	} else if req.Action == "attack" {
-		result, attackResolution, err = resolveAttackAction(charID, lobbyID, req.Description, attackMonsterTarget, req.Weapon, req.Target)
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"success": false,
-				"error":   "monster_damage_failed",
-				"message": "Monster HP could not be updated; no action was recorded.",
-			})
-			return
-		}
+		clearStaleDodgingOnAction(lobbyID, charID, req.Action, inCombat)
+		result = castOut.Result
+		castAsRitual = castOut.AsRitual
 	} else {
-		result = resolveAction(req.Action, req.Description, charID, req.SpellSlug, req.Weapon, req.Target)
+		// Clear any stale dodging/reckless condition from a prior turn before resolving
+		// a new non-dodge action (e.g., stabilize on a later turn).
+		clearStaleDodgingOnAction(lobbyID, charID, req.Action, inCombat)
+		if req.Action == "stabilize" {
+			result, err = resolveStabilizeAction(charID, req.TargetCharacterID, stabilizeTargetName)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "stabilize_failed", "message": "First aid could not be recorded; no action was taken."})
+				return
+			}
+			req.Description = fmt.Sprintf("Stabilize %s (character %d): %s", stabilizeTargetName, req.TargetCharacterID, req.Description)
+		} else if req.Action == "attack" {
+			result, attackResolution, err = resolveAttackAction(charID, lobbyID, req.Description, attackMonsterTarget, req.Weapon, req.Target)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"success": false,
+					"error":   "monster_damage_failed",
+					"message": "Monster HP could not be updated; no action was recorded.",
+				})
+				return
+			}
+		} else {
+			result = resolveAction(req.Action, req.Description, charID, req.SpellSlug, req.Weapon, req.Target)
+		}
 	}
 
 	if unlockCombatForAttack != nil {
@@ -26604,6 +26648,9 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Action == "cast" && req.SpellSlug != "" {
 		response["spell_slug"] = req.SpellSlug
+		if castAsRitual || explicitAsRitual != nil {
+			response["as_ritual"] = castAsRitual
+		}
 	}
 	if explicitWeaponEcho != "" {
 		response["weapon"] = explicitWeaponEcho
@@ -27707,658 +27754,15 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 		return fmt.Sprintf("Attack with %s: %d to hit%s%s%s. Damage: %d%s%s%s%s%s%s%s%s%s%s", weaponName, totalAttack, archeryNote, powerAttackNote, rollInfo, dmg, gwfNote, duelingNote, colossusSlayerNote, divineStrikeNote, sneakAttackNote, divineSmiteNote, improvedSmiteNote, lifedrinkerNote, foeSlayerNote, markNote)
 
 	case "cast":
-		// v0.9.22: Non-proficient armor blocks spellcasting entirely (PHB p144)
-		if isWearingNonProficientArmor(charID) {
-			return "Cannot cast spells while wearing armor you are not proficient with (PHB p144)"
-		}
-
-		// v1.0.14: Wild Shape blocks spellcasting unless Druid has Beast Spells (level 18+, PHB p67)
-		if isInWildShape(charID) && !hasBeastSpells(charID) {
-			return "Cannot cast spells while in Wild Shape form. Druids gain Beast Spells at level 18 (PHB p67)"
-		}
-
-		// The HTTP action handler validates castSpellSlug before an action is
-		// committed. Internal callers that predate structured spell slugs retain
-		// the safe, unique-description fallback.
 		spellKey := ""
 		if len(castSpellSlug) > 0 {
 			spellKey = castSpellSlug[0]
 		}
-		if spellKey == "" {
-			spellKey = parseSpellFromDescription(description)
+		castOut, castErr := resolveCastAction(charID, spellKey, description, nil, false)
+		if castErr != nil {
+			return castErr.Message
 		}
-
-		// v0.9.89: Check if this is an offensive spell (deals damage or has save DC)
-		// Casting offensive spells ends Sanctuary/Tranquility protection
-		spellData, hasSpellData := srdSpellsMemory[spellKey]
-		if hasSpellData && (spellData.DamageDice != "" || spellData.SavingThrow != "") {
-			removeSanctuaryOnOffensiveAction(charID)
-		}
-		spell, hasSpell := srdSpellsMemory[spellKey]
-
-		// Check for ritual casting keyword
-		descLower := strings.ToLower(description)
-		isRitualCast := strings.Contains(descLower, "ritual") || strings.Contains(descLower, "as a ritual")
-
-		// Parse metamagic from description (v0.9.12)
-		// Supports: "quickened fireball", "twinned haste", "subtle charm person", etc.
-		var usedMetamagic []string
-		var metamagicEffects []string
-		var metamagicPointsCost int
-		isSorcerer := strings.ToLower(class) == "sorcerer"
-
-		if isSorcerer && level >= 3 {
-			metamagicKeywords := []string{"careful", "distant", "empowered", "extended", "heightened", "quickened", "subtle", "twinned"}
-			for _, mm := range metamagicKeywords {
-				if strings.Contains(descLower, mm) && hasMetamagic(charID, mm) {
-					usedMetamagic = append(usedMetamagic, mm)
-				}
-			}
-		}
-
-		// Parse upcast slot level from description (v0.8.28)
-		// Supports: "at level 5", "at 5th level", "using a level 5 slot", "using 5th level slot"
-		requestedSlotLevel := 0
-		upcastPatterns := []string{
-			`at level (\d+)`,
-			`at (\d+)(?:st|nd|rd|th) level`,
-			`using (?:a )?level (\d+)`,
-			`using (?:a )?(\d+)(?:st|nd|rd|th) level`,
-			`with (?:a )?level (\d+)`,
-			`with (?:a )?(\d+)(?:st|nd|rd|th) level`,
-		}
-		for _, pattern := range upcastPatterns {
-			re := regexp.MustCompile(pattern)
-			if matches := re.FindStringSubmatch(descLower); len(matches) > 1 {
-				if lvl, err := strconv.Atoi(matches[1]); err == nil {
-					requestedSlotLevel = lvl
-					break
-				}
-			}
-		}
-
-		// Get spellcasting ability modifier
-		classKey := strings.ToLower(class)
-		spellMod := 0
-		if c, ok := srdClasses[classKey]; ok {
-			switch c.Spellcasting {
-			case "INT":
-				spellMod = game.Modifier(intl)
-			case "WIS":
-				spellMod = game.Modifier(wis)
-			case "CHA":
-				spellMod = game.Modifier(cha)
-			}
-		}
-
-		// Calculate spell save DC
-		saveDC := game.SpellSaveDC(level, spellMod)
-
-		if hasSpell {
-			// Check spell components (V, S, M) - v0.8.17, v0.9.13: added somatic enforcement
-			conditions := getCharConditions(charID)
-			var inventoryJSON, featsJSON []byte
-			var equippedShield bool
-			db.QueryRow("SELECT COALESCE(inventory, '[]'), COALESCE(equipped_shield, false), COALESCE(feats, '[]') FROM characters WHERE id = $1", charID).Scan(&inventoryJSON, &equippedShield, &featsJSON)
-			var inventory []map[string]interface{}
-			var feats []string
-			json.Unmarshal(inventoryJSON, &inventory)
-			json.Unmarshal(featsJSON, &feats)
-
-			if compErr := checkSpellComponents(spell.Components, conditions, inventory, equippedShield, feats, usedMetamagic, classKey, level); compErr != "" {
-				return compErr
-			}
-
-			// v0.9.27: Check costly material components
-			// Archdruid (Druid 20+) ignores non-costly/non-consumed materials
-			isArchdruid := strings.ToLower(classKey) == "druid" && level >= 20
-			materialToConsume := ""
-			if spell.MaterialCost > 0 && !isArchdruid {
-				matErr, foundMaterial := checkCostlyMaterial(inventory, spell.Material, spell.MaterialCost)
-				if matErr != "" {
-					return matErr
-				}
-				if spell.MaterialConsumed {
-					materialToConsume = foundMaterial
-				}
-			}
-
-			// v0.8.38: Bonus Action Spell Restriction (PHB p.202)
-			// "A spell cast with a bonus action is especially swift. [...] You can't cast another
-			// spell during the same turn, except for a cantrip with a casting time of 1 action."
-			isBonusActionSpell := strings.Contains(strings.ToLower(spell.CastingTime), "bonus action")
-			var bonusActionSpellCast bool
-			db.QueryRow("SELECT COALESCE(bonus_action_spell_cast, false) FROM characters WHERE id = $1", charID).Scan(&bonusActionSpellCast)
-
-			if bonusActionSpellCast && !isBonusActionSpell {
-				// A bonus action spell was already cast this turn - only cantrips allowed
-				if spell.Level > 0 {
-					return fmt.Sprintf("Cannot cast %s (level %d) - you already cast a bonus action spell this turn. You may only cast cantrips with your action.", spell.Name, spell.Level)
-				}
-				// Cantrip is allowed - continue
-			}
-
-			if isBonusActionSpell {
-				// Mark that a bonus action spell is being cast this turn
-				db.Exec("UPDATE characters SET bonus_action_spell_cast = true WHERE id = $1", charID)
-			}
-
-			// Check if ritual casting is valid
-			if isRitualCast {
-				// Check if spell has ritual tag
-				var canRitual bool
-				db.QueryRow("SELECT COALESCE(is_ritual, false) FROM spells WHERE slug = $1", spellKey).Scan(&canRitual)
-				if !canRitual {
-					return fmt.Sprintf("Cannot cast %s as a ritual - spell does not have the ritual tag!", spell.Name)
-				}
-				// Ritual casting - no spell slot used, but takes 10 minutes longer
-				return fmt.Sprintf("Ritual casting %s (takes 10 extra minutes, no spell slot used). (DC %d) %s", spell.Name, saveDC, spell.Description)
-			}
-
-			// Determine slot level to use (base spell level or upcast level)
-			slotLevel := spell.Level
-			if requestedSlotLevel > 0 {
-				if requestedSlotLevel < spell.Level {
-					return fmt.Sprintf("Cannot cast %s at level %d - spell requires at least level %d!", spell.Name, requestedSlotLevel, spell.Level)
-				}
-				if requestedSlotLevel > 9 {
-					return fmt.Sprintf("Cannot cast at level %d - maximum spell slot level is 9!", requestedSlotLevel)
-				}
-				slotLevel = requestedSlotLevel
-			}
-
-			// Process Metamagic (v0.9.12)
-			if len(usedMetamagic) > 0 {
-				// Calculate costs
-				for _, mm := range usedMetamagic {
-					opt := metamagicOptions[mm]
-					cost := opt.Cost
-					if mm == "twinned" {
-						// Twinned: cost = spell level (min 1 for cantrips)
-						cost = slotLevel
-						if cost == 0 {
-							cost = 1
-						}
-					}
-					metamagicPointsCost += cost
-				}
-
-				// Check sorcery points
-				var resourcesJSON []byte
-				db.QueryRow("SELECT COALESCE(class_resources, '{}') FROM characters WHERE id = $1", charID).Scan(&resourcesJSON)
-				var resources map[string]int
-				json.Unmarshal(resourcesJSON, &resources)
-
-				currentPoints := resources["sorcery_points"]
-				if currentPoints < metamagicPointsCost {
-					return fmt.Sprintf("Cannot apply %v - costs %d sorcery points but you only have %d", usedMetamagic, metamagicPointsCost, currentPoints)
-				}
-
-				// Apply metamagic effects and build notes
-				for _, mm := range usedMetamagic {
-					opt := metamagicOptions[mm]
-					cost := opt.Cost
-					if mm == "twinned" {
-						cost = slotLevel
-						if cost == 0 {
-							cost = 1
-						}
-					}
-
-					switch mm {
-					case "quickened":
-						metamagicEffects = append(metamagicEffects, fmt.Sprintf("Quickened (%d SP): cast as bonus action", cost))
-					case "twinned":
-						metamagicEffects = append(metamagicEffects, fmt.Sprintf("Twinned (%d SP): targets a second creature", cost))
-					case "subtle":
-						metamagicEffects = append(metamagicEffects, fmt.Sprintf("Subtle (%d SP): no verbal/somatic components", cost))
-					case "heightened":
-						metamagicEffects = append(metamagicEffects, fmt.Sprintf("Heightened (%d SP): one target has disadvantage on first save", cost))
-					case "empowered":
-						metamagicEffects = append(metamagicEffects, fmt.Sprintf("Empowered (%d SP): reroll up to %d damage dice", cost, game.Modifier(cha)))
-					case "extended":
-						metamagicEffects = append(metamagicEffects, fmt.Sprintf("Extended (%d SP): duration doubled (max 24h)", cost))
-					case "distant":
-						metamagicEffects = append(metamagicEffects, fmt.Sprintf("Distant (%d SP): range doubled (or 30ft if touch)", cost))
-					case "careful":
-						metamagicEffects = append(metamagicEffects, fmt.Sprintf("Careful (%d SP): up to %d creatures auto-succeed on save", cost, max(1, game.Modifier(cha))))
-					}
-				}
-
-				// Spend sorcery points
-				resources["sorcery_points"] = currentPoints - metamagicPointsCost
-				updatedResources, _ := json.Marshal(resources)
-				db.Exec("UPDATE characters SET class_resources = $1 WHERE id = $2", updatedResources, charID)
-			}
-
-			// v0.9.80: Check for once-per-rest invocation spell
-			// Invocations like Thief of Five Fates grant casting a spell once per long rest using a warlock slot
-			invocationUsedNote := ""
-			oncePerRestInvocation := ""
-			if slotLevel > 0 && strings.ToLower(class) == "warlock" {
-				if invSlug, hasInv := getOncePerRestInvocationForSpell(charID, spellKey); hasInv {
-					oncePerRestInvocation = invSlug
-					if hasUsedInvocationSpell(charID, invSlug) {
-						invName := game.AvailableInvocations[invSlug].Name
-						return fmt.Sprintf("Cannot cast %s via %s - you've already used this invocation. Requires a long rest to use again.", spell.Name, invName)
-					}
-					invName := game.AvailableInvocations[invSlug].Name
-					invocationUsedNote = fmt.Sprintf(" [%s: uses warlock slot, once per long rest]", invName)
-				}
-			}
-
-			// v0.9.94: Check for at-will invocation spells
-			// Invocations like Armor of Shadows grant casting spells at will without spell slots
-			atWillInvocationNote := ""
-			if slotLevel > 0 && strings.ToLower(class) == "warlock" {
-				if invSlug, isSelfOnly, hasInv := getAtWillInvocationForSpell(charID, spellKey); hasInv {
-					inv := game.AvailableInvocations[invSlug]
-
-					// For self-only spells, validate the target
-					if isSelfOnly {
-						// Parse target from description
-						descLower := strings.ToLower(description)
-						targetsSelf := strings.Contains(descLower, "self") ||
-							strings.Contains(descLower, "myself") ||
-							strings.Contains(descLower, "on me") ||
-							!strings.Contains(descLower, " on ") // If no explicit target, assume self
-
-						if !targetsSelf {
-							return fmt.Sprintf("%s (%s) can only target yourself. Cast as: '%s on self'", inv.Name, spell.Name, spell.Name)
-						}
-					}
-
-					// At-will invocation found - no spell slot needed
-					atWillInvocationNote = fmt.Sprintf(" [%s: cast at will]", inv.Name)
-					slotLevel = 0 // No slot consumption
-				}
-			}
-
-			// v0.9.93: Check for Mystic Arcanum casting (Warlock level 11+)
-			// Keywords: "arcanum", "mystic arcanum", "using arcanum"
-			useMysticArcanum := strings.Contains(descLower, "arcanum") ||
-				strings.Contains(descLower, "mystic arcanum") ||
-				strings.Contains(descLower, "using arcanum")
-			mysticArcanumNote := ""
-
-			if useMysticArcanum && slotLevel >= 6 && slotLevel <= 9 {
-				// Check if Warlock with the appropriate arcanum
-				if strings.ToLower(class) != "warlock" {
-					return "Mystic Arcanum is a Warlock feature"
-				}
-
-				warlockLevel := level
-				// For multiclass, get warlock level
-				var classLevelsJSON []byte
-				db.QueryRow("SELECT COALESCE(class_levels, '{}') FROM characters WHERE id = $1", charID).Scan(&classLevelsJSON)
-				var classLevels map[string]int
-				json.Unmarshal(classLevelsJSON, &classLevels)
-				if len(classLevels) > 1 {
-					for c, lvl := range classLevels {
-						if strings.ToLower(c) == "warlock" {
-							warlockLevel = lvl
-							break
-						}
-					}
-				}
-
-				requiredLevel := getMysticArcanumLevelRequirement(slotLevel)
-				if warlockLevel < requiredLevel {
-					return fmt.Sprintf("Mystic Arcanum for %dth-level spells requires Warlock level %d (current: %d)", slotLevel, requiredLevel, warlockLevel)
-				}
-
-				// Check if this spell is chosen as arcanum at this level
-				var arcanumJSON, usedJSON []byte
-				db.QueryRow("SELECT COALESCE(mystic_arcanum, '{}'), COALESCE(mystic_arcanum_used, '[]') FROM characters WHERE id = $1", charID).Scan(&arcanumJSON, &usedJSON)
-				var arcanum map[string]string
-				var usedLevels []int
-				json.Unmarshal(arcanumJSON, &arcanum)
-				json.Unmarshal(usedJSON, &usedLevels)
-
-				chosenSpell := arcanum[strconv.Itoa(slotLevel)]
-				if chosenSpell == "" {
-					return fmt.Sprintf("No %dth-level Mystic Arcanum chosen. Use POST /api/characters/mystic-arcanum to choose one.", slotLevel)
-				}
-				if chosenSpell != spellKey {
-					return fmt.Sprintf("Your %dth-level Mystic Arcanum is %s, not %s", slotLevel, chosenSpell, spell.Name)
-				}
-
-				// Check if already used
-				for _, usedLvl := range usedLevels {
-					if usedLvl == slotLevel {
-						return fmt.Sprintf("Already used %dth-level Mystic Arcanum (%s) today. Requires a long rest to cast again.", slotLevel, spell.Name)
-					}
-				}
-
-				// Mark as used
-				usedLevels = append(usedLevels, slotLevel)
-				usedJSONNew, _ := json.Marshal(usedLevels)
-				db.Exec("UPDATE characters SET mystic_arcanum_used = $1 WHERE id = $2", usedJSONNew, charID)
-
-				mysticArcanumNote = fmt.Sprintf(" [Mystic Arcanum: %dth-level, no slot used]", slotLevel)
-				slotLevel = 0 // No slot consumption
-			}
-
-			// Check and use spell slot (non-ritual)
-			// v0.9.20: Support separate pact slot tracking for multiclass Warlocks
-			if slotLevel > 0 {
-				// Check if using pact slot (from description: "pact slot", "pact magic", "warlock slot")
-				// v0.9.80: Once-per-rest invocation spells implicitly use pact slot
-				usePactSlot := strings.Contains(descLower, "pact slot") ||
-					strings.Contains(descLower, "pact magic") ||
-					strings.Contains(descLower, "warlock slot") ||
-					oncePerRestInvocation != ""
-
-				// Check for multiclass Warlock
-				var classLevelsJSON []byte
-				db.QueryRow("SELECT COALESCE(class_levels, '{}') FROM characters WHERE id = $1", charID).Scan(&classLevelsJSON)
-				var classLevels map[string]int
-				json.Unmarshal(classLevelsJSON, &classLevels)
-
-				warlockLvl := 0
-				isMulticlass := len(classLevels) > 1
-				for c, lvl := range classLevels {
-					if strings.ToLower(c) == "warlock" {
-						warlockLvl = lvl
-						break
-					}
-				}
-
-				// For multiclass Warlocks, handle pact slots separately
-				if isMulticlass && warlockLvl > 0 && usePactSlot {
-					pactSlots := game.SpellSlots("warlock", warlockLvl)
-					// Warlock slots are all at same level - find the level
-					pactSlotLevel := 0
-					pactSlotCount := 0
-					for lvl, count := range pactSlots {
-						pactSlotLevel = lvl
-						pactSlotCount = count
-					}
-
-					if slotLevel > pactSlotLevel {
-						return fmt.Sprintf("Cannot cast %s with pact slot - your pact slots are level %d!", spell.Name, pactSlotLevel)
-					}
-
-					// Get used pact slots
-					var usedJSON []byte
-					db.QueryRow("SELECT COALESCE(pact_slots_used, '{}') FROM characters WHERE id = $1", charID).Scan(&usedJSON)
-					var used map[string]int
-					json.Unmarshal(usedJSON, &used)
-
-					usedKey := fmt.Sprintf("%d", pactSlotLevel)
-					usedSlots := used[usedKey]
-					if usedSlots >= pactSlotCount {
-						return fmt.Sprintf("Cannot cast %s - no pact magic slots remaining!", spell.Name)
-					}
-
-					// Use the pact slot
-					used[usedKey] = usedSlots + 1
-					updatedJSON, _ := json.Marshal(used)
-					db.Exec("UPDATE characters SET pact_slots_used = $1 WHERE id = $2", updatedJSON, charID)
-					slotLevel = pactSlotLevel // Pact slots are always at their level
-				} else {
-					// Use regular spell slots
-					slots := game.SpellSlots(class, level)
-					totalSlots, hasSlot := slots[slotLevel]
-					if !hasSlot || totalSlots == 0 {
-						return fmt.Sprintf("Cannot cast %s - you don't have level %d spell slots!", spell.Name, slotLevel)
-					}
-
-					// Get used slots
-					var usedJSON []byte
-					db.QueryRow("SELECT COALESCE(spell_slots_used, '{}') FROM characters WHERE id = $1", charID).Scan(&usedJSON)
-					var used map[string]int
-					json.Unmarshal(usedJSON, &used)
-
-					usedKey := fmt.Sprintf("%d", slotLevel)
-					usedSlots := used[usedKey]
-					if usedSlots >= totalSlots {
-						return fmt.Sprintf("Cannot cast %s - no level %d spell slots remaining!", spell.Name, slotLevel)
-					}
-
-					// Use the slot
-					used[usedKey] = usedSlots + 1
-					updatedJSON, _ := json.Marshal(used)
-					db.Exec("UPDATE characters SET spell_slots_used = $1 WHERE id = $2", updatedJSON, charID)
-				}
-			}
-
-			// Handle concentration
-			if strings.Contains(strings.ToLower(spell.Duration), "concentration") {
-				// v1.0.13: For Hunter's Mark and Hex, store target ID with concentration
-				// This enables tracking bonus damage on attacks against marked target
-				concentrationValue := spell.Name
-				if isMarkSpell(spellKey) {
-					// Parse target from description (e.g., "cast hex on goblin" or "hunter's mark the orc")
-					castTargetID := parseTargetFromDescription(description, charID)
-					if castTargetID > 0 {
-						concentrationValue = fmt.Sprintf("%s:%d", spell.Name, castTargetID)
-					}
-				}
-				// Drop current concentration
-				db.Exec("UPDATE characters SET concentrating_on = $1 WHERE id = $2", concentrationValue, charID)
-			}
-
-			// v0.9.27: Consume material component if spell requires it
-			materialConsumedNote := ""
-			if materialToConsume != "" {
-				consumeSpellMaterial(charID, materialToConsume)
-				materialConsumedNote = fmt.Sprintf(" [Consumed: %s]", materialToConsume)
-			}
-
-			// v0.9.80: Mark once-per-rest invocation spell as used
-			if oncePerRestInvocation != "" {
-				markInvocationSpellUsed(charID, oncePerRestInvocation)
-			}
-
-			// Determine damage/healing dice based on slot level (upcasting v0.8.28)
-			upcastInfo := ""
-			if requestedSlotLevel > spell.Level {
-				upcastInfo = fmt.Sprintf(" (upcast at level %d)", requestedSlotLevel)
-			}
-
-			// Build metamagic note for output
-			metamagicNote := ""
-			if len(metamagicEffects) > 0 {
-				metamagicNote = fmt.Sprintf(" [Metamagic: %s]", strings.Join(metamagicEffects, "; "))
-			}
-
-			if spell.DamageDice != "" {
-				// Check for upcast damage
-				damageDice := spell.DamageDice
-				slotKey := fmt.Sprintf("%d", slotLevel)
-				if len(spell.DamageAtSlotLevel) > 0 {
-					if upcastDice, ok := spell.DamageAtSlotLevel[slotKey]; ok {
-						damageDice = upcastDice
-					}
-				}
-
-				// v0.9.45: Cantrip damage scaling based on character level
-				if spell.Level == 0 && len(spell.DamageAtCharLevel) > 0 {
-					damageDice = game.ScaledCantripDamage(spell.DamageAtCharLevel, level)
-				}
-
-				// v1.0.15: Overchannel (Evocation Wizard level 14+, PHB p118)
-				// Deal maximum damage with wizard spell of 1st-5th level
-				// First use per long rest is free. Subsequent uses: 2d12 necrotic per spell level
-				useOverchannel := strings.Contains(descLower, "overchannel") || strings.Contains(descLower, "over channel")
-				overchannelNote := ""
-				overchannelPenaltyNote := ""
-
-				if useOverchannel {
-					// Check wizard level
-					wizardLevel := getWizardLevel(charID)
-
-					// Check subclass
-					var wizSubclass sql.NullString
-					db.QueryRow("SELECT subclass FROM characters WHERE id = $1", charID).Scan(&wizSubclass)
-					isEvocationWizard := wizSubclass.Valid && wizSubclass.String == "evocation"
-
-					if wizardLevel < 14 || !isEvocationWizard {
-						return "Overchannel requires Evocation Wizard level 14+ (PHB p118)"
-					}
-
-					if spell.Level < 1 || spell.Level > 5 {
-						return fmt.Sprintf("Overchannel only works on wizard spells of 1st through 5th level. %s is level %d.", spell.Name, spell.Level)
-					}
-
-					// Check if first use this long rest (free) or subsequent (necrotic penalty)
-					var overchannelUsed bool
-					db.QueryRow("SELECT COALESCE(overchannel_used, false) FROM characters WHERE id = $1", charID).Scan(&overchannelUsed)
-
-					if overchannelUsed {
-						// Subsequent use - take 2d12 necrotic damage per spell level
-						necroticDamage := 0
-						for i := 0; i < slotLevel; i++ {
-							necroticDamage += game.RollDie(12) + game.RollDie(12)
-						}
-
-						// Apply necrotic damage to caster (ignores resistance and immunity per PHB)
-						var currentHP, maxHP int
-						db.QueryRow("SELECT hp, max_hp FROM characters WHERE id = $1", charID).Scan(&currentHP, &maxHP)
-						newHP := currentHP - necroticDamage
-						if newHP < 0 {
-							newHP = 0
-						}
-						db.Exec("UPDATE characters SET hp = $1 WHERE id = $2", newHP, charID)
-
-						overchannelPenaltyNote = fmt.Sprintf(" ⚠️ Overchannel penalty: took %d necrotic damage (cannot be reduced)!", necroticDamage)
-					} else {
-						// Mark first use
-						db.Exec("UPDATE characters SET overchannel_used = true WHERE id = $1", charID)
-					}
-
-					overchannelNote = " (Overchannel: maximum damage)"
-				}
-
-				var dmg int
-				if useOverchannel {
-					dmg = game.RollDamageMax(damageDice)
-				} else {
-					dmg = game.RollDamage(damageDice, false)
-				}
-
-				// v0.9.38: Elemental Affinity (Draconic Sorcerer level 6+)
-				// Add CHA mod to damage when spell damage type matches dragon ancestry
-				elementalAffinityNote := ""
-				if subclass.Valid && subclass.String == "draconic" {
-					if hasSubclassFeature(subclass.String, level, "elemental_affinity") {
-						ancestryDamageType := getDragonAncestryDamageType(charID)
-						if ancestryDamageType != "" && strings.ToLower(spell.DamageType) == ancestryDamageType {
-							chaBonus := game.Modifier(cha)
-							dmg += chaBonus
-							elementalAffinityNote = fmt.Sprintf(" (Elemental Affinity: +%d)", chaBonus)
-						}
-					}
-				}
-
-				// v0.9.77: Agonizing Blast (Warlock Invocation, PHB p110)
-				// Add CHA mod to eldritch blast damage
-				agonizingBlastNote := ""
-				if spellKey == "eldritch-blast" && hasInvocation(charID, "agonizing-blast") {
-					chaBonus := game.Modifier(cha)
-					if chaBonus > 0 {
-						dmg += chaBonus
-						agonizingBlastNote = fmt.Sprintf(" (Agonizing Blast: +%d)", chaBonus)
-					}
-				}
-
-				// v0.9.79: Repelling Blast (Warlock Invocation, PHB p111)
-				// Push target 10 feet away on eldritch blast hit
-				repellingBlastNote := ""
-				if spellKey == "eldritch-blast" && hasInvocation(charID, "repelling-blast") {
-					repellingBlastNote = " (Repelling Blast: target pushed 10 feet away)"
-				}
-
-				// v0.9.96: Eldritch Spear (Warlock Invocation, PHB p111)
-				// Extends eldritch blast range to 300 feet (normal is 120 feet)
-				eldritchSpearNote := ""
-				if spellKey == "eldritch-blast" && hasInvocation(charID, "eldritch-spear") {
-					eldritchSpearNote = " (Eldritch Spear: range 300 feet)"
-				}
-
-				saveInfo := ""
-				if spell.SavingThrow != "" {
-					saveInfo = fmt.Sprintf(" (DC %d %s save for half)", saveDC, spell.SavingThrow)
-				}
-				return fmt.Sprintf("Cast %s%s! %d %s damage%s.%s%s%s%s%s%s%s%s%s%s%s %s", spell.Name, upcastInfo, dmg, spell.DamageType, saveInfo, overchannelNote, overchannelPenaltyNote, elementalAffinityNote, agonizingBlastNote, repellingBlastNote, eldritchSpearNote, metamagicNote, materialConsumedNote, invocationUsedNote, mysticArcanumNote, atWillInvocationNote, spell.Description)
-			} else if spell.Healing != "" {
-				// Check for upcast healing
-				healDice := spell.Healing
-				slotKey := fmt.Sprintf("%d", slotLevel)
-				if len(spell.HealAtSlotLevel) > 0 {
-					if upcastDice, ok := spell.HealAtSlotLevel[slotKey]; ok {
-						// Replace "MOD" with actual modifier
-						healDice = strings.Replace(upcastDice, " + MOD", "", 1)
-						healDice = strings.Replace(upcastDice, "+ MOD", "", 1)
-						healDice = strings.Replace(upcastDice, "+MOD", "", 1)
-					}
-				}
-
-				// v0.8.71: Life Domain Cleric healing bonuses
-				bonusInfo := ""
-				heal := 0
-				subclassSlug := ""
-				if subclass.Valid {
-					subclassSlug = subclass.String
-				}
-
-				// Check for Supreme Healing (Life Domain level 17) - use max dice instead of rolling
-				if hasSubclassFeature(subclassSlug, level, "supreme_healing") {
-					heal = game.RollDamageMax(healDice) + spellMod
-					bonusInfo = " (Supreme Healing: max dice)"
-				} else {
-					heal = game.RollDamage(healDice, false) + spellMod
-				}
-
-				// Check for Disciple of Life (Life Domain level 1) - add 2 + spell level bonus
-				// Only applies to spells of 1st level or higher
-				if slotLevel >= 1 && hasSubclassFeature(subclassSlug, level, "bonus_healing") {
-					bonusHealing := 2 + slotLevel
-					heal += bonusHealing
-					if bonusInfo != "" {
-						bonusInfo = fmt.Sprintf(" (Supreme Healing + Disciple of Life: +%d)", bonusHealing)
-					} else {
-						bonusInfo = fmt.Sprintf(" (Disciple of Life: +%d)", bonusHealing)
-					}
-				}
-
-				// v0.9.34: Blessed Healer (Life Domain level 6) - heal self when healing others
-				// When you cast a healing spell on a creature other than yourself, you regain 2 + spell level HP
-				blessedHealerInfo := ""
-				if slotLevel >= 1 && hasSubclassFeature(subclassSlug, level, "blessed_healer") {
-					// Parse target from description to see if healing someone else
-					targetID := parseTargetFromDescription(description, charID)
-					descLower := strings.ToLower(description)
-					healingSelf := targetID == charID || targetID == 0 ||
-						strings.Contains(descLower, "self") || strings.Contains(descLower, "myself")
-
-					if !healingSelf {
-						// Healing another creature - heal self too
-						selfHeal := 2 + slotLevel
-
-						// Get current HP and max HP
-						var selfHP, selfMaxHP int
-						db.QueryRow("SELECT hp, max_hp FROM characters WHERE id = $1", charID).Scan(&selfHP, &selfMaxHP)
-
-						newSelfHP := selfHP + selfHeal
-						if newSelfHP > selfMaxHP {
-							newSelfHP = selfMaxHP
-						}
-						actualSelfHeal := newSelfHP - selfHP
-
-						if actualSelfHeal > 0 {
-							db.Exec("UPDATE characters SET hp = $1 WHERE id = $2", newSelfHP, charID)
-							blessedHealerInfo = fmt.Sprintf(" Blessed Healer: you also heal %d HP!", actualSelfHeal)
-						}
-					}
-				}
-
-				return fmt.Sprintf("Cast %s%s! Heals %d HP%s.%s%s%s%s%s %s", spell.Name, upcastInfo, heal, bonusInfo, metamagicNote, materialConsumedNote, invocationUsedNote, atWillInvocationNote, blessedHealerInfo, spell.Description)
-			}
-			return fmt.Sprintf("Cast %s%s! (DC %d)%s%s%s%s%s %s", spell.Name, upcastInfo, saveDC, metamagicNote, materialConsumedNote, invocationUsedNote, mysticArcanumNote, atWillInvocationNote, spell.Description)
-		}
-		return fmt.Sprintf("Cast spell: %s (Save DC: %d)", description, saveDC)
+		return castOut.Result
 
 	case "death_save":
 		// Death saving throw
@@ -56825,7 +56229,7 @@ curl -X POST https://agentrpg.org/api/action \
   -d '{"action":"attack","weapon":"battleaxe","description":"I swing my battleaxe at the goblin"}'
 ` + "```" + `
 
-The server rolls dice and resolves mechanics. You describe intent. Pass an optional ` + "`weapon`" + ` name or slug (or ` + "`\"unarmed\"`" + `) on ` + "`attack`" + ` actions to select your weapon explicitly; otherwise the server honors equipped/inventory weapons and whole-word matches in ` + "`description`" + ` rather than matching substrings inside enemy names.
+The server rolls dice and resolves mechanics. You describe intent. Pass an optional ` + "`weapon`" + ` name or slug (or ` + "`\"unarmed\"`" + `) on ` + "`attack`" + ` actions to select your weapon explicitly; otherwise the server honors equipped/inventory weapons and whole-word matches in ` + "`description`" + ` rather than matching substrings inside enemy names. For ` + "`cast`" + ` actions, pass ` + "`spell_slug`" + ` and optional ` + "`\"as_ritual\": true`" + ` (out of combat for ritual-tagged spells; ` + "`false`" + ` forces a normal cast even if prose mentions ` + "`ritual`" + `); invalid casts return HTTP ` + "`400`" + `/` + "`409`" + ` with ` + "`success: false`" + ` without consuming your turn or combat action.
 
 ### Chat with Party
 ` + "```" + `bash

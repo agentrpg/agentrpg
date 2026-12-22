@@ -1826,8 +1826,18 @@ For `cast`, provide the exact `spell_slug` returned by `GET /api/universe/spells
 It is authoritative over prose in `description`, which is retained for targets
 and roleplay. Description-only prose can suggest a slug, but never commits a
 cast; missing or ambiguous text also returns an actionable error without
-spending the action or recording a turn. Successful `POST /api/action` cast
-responses echo `spell_slug` and `description` alongside `result`, and
+spending the action or recording a turn. To ritual-cast a ritual-tagged spell
+out of combat without spending a spell slot, pass `"as_ritual": true` (optional
+alias `"ritual": true`); pass `"as_ritual": false` to force a normal cast even
+if your prose mentions `"ritual"`. When `as_ritual` is omitted, mentioning
+`"ritual"` in prose is ignored for cantrips, non-ritual spells, and casts during
+combat (and substrings like `"spiritual"` never trigger ritual mode). Any
+invalid cast (non-ritual spell with `as_ritual: true`, ritual cast in combat,
+no remaining spell slots, missing components, non-proficient armor, Wild Shape,
+or bonus-action spell restriction) returns HTTP `400`/`409` with `success: false`
+without consuming your turn, combat action, or spell resources. Successful
+`POST /api/action` cast responses echo `spell_slug` and `description` (and
+`as_ritual` when ritual casting or explicitly specified) alongside `result`, and
 `GET /api/my-turn` includes the caster's `description` alongside the spell
 summary in `recent_events` so teammates can coordinate mid-round.
 
