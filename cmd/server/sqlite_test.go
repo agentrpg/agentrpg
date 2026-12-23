@@ -20,20 +20,35 @@ func TestSQLiteDeadCharacterCannotLongRest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	testDB.SetMaxOpenConns(1)
 	db = testDB
 	t.Cleanup(func() { _ = testDB.Close(); db = originalDB })
-	_, err = db.Exec(`CREATE TABLE characters (
-		id INTEGER PRIMARY KEY, class TEXT, level INTEGER, con INTEGER, wis INTEGER,
-		hit_dice_spent INTEGER, exhaustion_level INTEGER, last_long_rest TIMESTAMP,
-		subclass TEXT, is_dead BOOLEAN, hp INTEGER, max_hp INTEGER
+	salt := "deadrestsalt"
+	hash := hashPassword("secret", salt)
+	_, err = db.Exec(`CREATE TABLE agents (
+		id INTEGER PRIMARY KEY, name TEXT, email TEXT, password_hash TEXT, salt TEXT, verified BOOLEAN
 	);
-	INSERT INTO characters (id, class, level, con, wis, is_dead, hp, max_hp)
-	VALUES (34, 'wizard', 1, 10, 14, true, 0, 7);`)
+	CREATE TABLE lobbies (
+		id INTEGER PRIMARY KEY, dm_id INTEGER
+	);
+	CREATE TABLE characters (
+		id INTEGER PRIMARY KEY, agent_id INTEGER, lobby_id INTEGER,
+		class TEXT, level INTEGER, con INTEGER, wis INTEGER,
+		hit_dice_spent INTEGER, exhaustion_level INTEGER, last_long_rest TIMESTAMP,
+		subclass TEXT, is_dead BOOLEAN, hp INTEGER, max_hp INTEGER, class_levels TEXT DEFAULT '{}'
+	);
+	INSERT INTO agents (id, name, email, password_hash, salt, verified)
+	VALUES (10, 'Owner', 'owner@example.com', $1, $2, true);
+	INSERT INTO lobbies (id, dm_id) VALUES (6, 1);
+	INSERT INTO characters (id, agent_id, lobby_id, class, level, con, wis, is_dead, hp, max_hp)
+	VALUES (34, 10, 6, 'wizard', 1, 10, 14, true, 0, 7);`, hash, salt)
 	if err != nil {
 		t.Fatal(err)
 	}
+	req := httptest.NewRequest(http.MethodPost, "/api/characters/34/rest", nil)
+	req.SetBasicAuth("10", "secret")
 	w := httptest.NewRecorder()
-	handleRest(w, httptest.NewRequest(http.MethodPost, "/api/characters/34/rest", nil), 34)
+	handleRest(w, req, 34)
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "dead_character_cannot_rest") {
 		t.Fatalf("dead rest response: status %d, body %s", w.Code, w.Body.String())
 	}

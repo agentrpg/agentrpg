@@ -6291,15 +6291,16 @@ func handleAPIRoot(w http.ResponseWriter, r *http.Request) {
 func handleAdminSeedClassSpells(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
-	if r.Method != "POST" {
-		json.NewEncoder(w).Encode(map[string]interface{}{"error": "POST required"})
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "method_not_allowed",
+			"message": "Method not allowed. Use POST.",
+		})
 		return
 	}
 
-	// Simple auth check - require admin token
-	adminToken := os.Getenv("ADMIN_TOKEN")
-	providedToken := r.Header.Get("X-Admin-Token")
-	if adminToken != "" && providedToken != adminToken {
+	if !isAuthorizedAdminSeedRequest(r) {
 		w.WriteHeader(http.StatusUnauthorized)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "unauthorized"})
 		return
@@ -6318,14 +6319,15 @@ func handleAdminSeedClassSpells(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			continue
 		}
-		defer resp.Body.Close()
 
 		var data struct {
 			Results []struct {
 				Index string `json:"index"`
 			} `json:"results"`
 		}
-		if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
+		decodeErr := json.NewDecoder(resp.Body).Decode(&data)
+		_ = resp.Body.Close()
+		if decodeErr != nil {
 			continue
 		}
 
@@ -9952,10 +9954,17 @@ func handleCharacterByID(w http.ResponseWriter, r *http.Request) {
 			handleHeal(w, r, charID)
 			return
 		case "conditions":
-			if r.Method == "DELETE" {
-				handleRemoveCondition(w, r, charID)
-			} else {
+			switch r.Method {
+			case http.MethodPost:
 				handleAddCondition(w, r, charID)
+			case http.MethodDelete:
+				handleRemoveCondition(w, r, charID)
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"error":   "method_not_allowed",
+					"message": "Method not allowed. Use POST to add or DELETE to remove a condition.",
+				})
 			}
 			return
 		case "rest":
@@ -42651,45 +42660,98 @@ func handleCombatStatus(w http.ResponseWriter, r *http.Request, campaignID int) 
 
 // handleDamage godoc
 // @Summary Apply damage to a character (GM only)
-// @Description Deal damage to a character, tracking HP, temp HP, death saves
+// @Description Deal damage to a character, tracking HP, temp HP, Wild Shape HP, resistance, concentration DC, and death saves
 // @Tags Combat
 // @Accept json
 // @Produce json
 // @Param id path int true "Character ID"
-// @Param Authorization header string true "Basic auth"
-// @Param request body object{damage=integer,damage_type=string} true "Damage to apply"
+// @Param Authorization header string true "Basic auth (campaign GM)"
+// @Param request body object{damage=integer,amount=integer,damage_type=string,critical=boolean} true "Damage to apply (damage or amount)"
 // @Success 200 {object} map[string]interface{} "Damage applied"
+// @Failure 400 {object} map[string]interface{} "Invalid JSON or non-positive damage"
+// @Failure 401 {object} map[string]interface{} "Unauthorized"
+// @Failure 403 {object} map[string]interface{} "Only campaign GM can damage characters"
+// @Failure 404 {object} map[string]interface{} "Character not found"
+// @Failure 409 {object} map[string]interface{} "Character is already dead"
+// @Security BasicAuth
 // @Router /characters/{id}/damage [post]
 func handleDamage(w http.ResponseWriter, r *http.Request, charID int) {
 	w.Header().Set("Content-Type", "application/json")
+
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "method_not_allowed",
+			"message": "Method not allowed. Use POST.",
+		})
+		return
+	}
+
+	if _, ok := authorizeCharacterMutation(w, r, charID, false, "only_gm_can_damage_character", "Only the campaign GM can apply damage to a character."); !ok {
+		return
+	}
 
 	var req struct {
 		Damage     int    `json:"damage"`
 		Amount     int    `json:"amount"`
 		DamageType string `json:"damage_type"`
+		Critical   bool   `json:"critical"`
 	}
-	json.NewDecoder(r.Body).Decode(&req)
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "invalid_json",
+			"message": "Invalid JSON body",
+		})
+		return
+	}
+	if req.Damage > 0 && req.Amount > 0 && req.Damage != req.Amount {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "conflicting_damage_amount",
+			"message": "damage and amount must match when both are provided",
+		})
+		return
+	}
 	if req.Damage <= 0 && req.Amount > 0 {
 		req.Damage = req.Amount
 	}
 
 	if req.Damage <= 0 {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "damage_must_be_positive"})
 		return
 	}
 
-	var hp, maxHP, tempHP int
+	var hp, maxHP, tempHP, deathFailures int
+	var isDead, isStable bool
 	var concentratingOn string
 	var wildShapeForm sql.NullString
 	var wildShapeHP, wildShapeMaxHP sql.NullInt64
 	err := db.QueryRow(`
 		SELECT hp, max_hp, COALESCE(temp_hp, 0), COALESCE(concentrating_on, ''),
-		       wild_shape_form, wild_shape_hp, wild_shape_max_hp
+		       wild_shape_form, wild_shape_hp, wild_shape_max_hp,
+		       COALESCE(is_dead, false), COALESCE(is_stable, false), COALESCE(death_save_failures, 0)
 		FROM characters WHERE id = $1
-	`, charID).Scan(&hp, &maxHP, &tempHP, &concentratingOn, &wildShapeForm, &wildShapeHP, &wildShapeMaxHP)
+	`, charID).Scan(&hp, &maxHP, &tempHP, &concentratingOn, &wildShapeForm, &wildShapeHP, &wildShapeMaxHP, &isDead, &isStable, &deathFailures)
 
 	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
+		if err == sql.ErrNoRows {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error", "details": err.Error()})
+		return
+	}
+
+	if isDead {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "character_already_dead",
+			"message": "Character is already dead.",
+		})
 		return
 	}
 
@@ -42706,6 +42768,44 @@ func handleDamage(w http.ResponseWriter, r *http.Request, charID int) {
 		result["damage_dealt"] = damage
 	} else {
 		result["damage_dealt"] = damage
+	}
+	damageAfterResistance := damage
+
+	// Already at 0 HP (unconscious): PHB p.197 death save failure rules.
+	if hp <= 0 {
+		if damage >= maxHP {
+			db.Exec("UPDATE characters SET hp = 0, is_stable = false, is_dead = true WHERE id = $1", charID)
+			clearTurnStartConditions(charID)
+			result["status"] = "INSTANT_DEATH"
+			result["is_dead"] = true
+			result["message"] = "Massive damage at 0 HP (damage >= max HP) - instant death!"
+		} else {
+			failuresAdded := 1
+			if req.Critical {
+				failuresAdded = 2
+			}
+			newFailures := deathFailures + failuresAdded
+			if newFailures >= 3 {
+				newFailures = 3
+				db.Exec("UPDATE characters SET hp = 0, is_stable = false, death_save_failures = $1, is_dead = true WHERE id = $2", newFailures, charID)
+				clearTurnStartConditions(charID)
+				result["status"] = "dead"
+				result["is_dead"] = true
+				result["death_save_failures"] = newFailures
+				result["message"] = "Took damage at 0 HP and reached 3 death save failures - dead!"
+			} else {
+				db.Exec("UPDATE characters SET hp = 0, is_stable = false, death_save_failures = $1 WHERE id = $2", newFailures, charID)
+				clearTurnStartConditions(charID)
+				result["status"] = "death_save_failure"
+				result["death_save_failures"] = newFailures
+				result["message"] = fmt.Sprintf("Took damage at 0 HP - suffered %d death save failure(s) (%d/3).", failuresAdded, newFailures)
+			}
+		}
+		result["hp"] = 0
+		result["max_hp"] = maxHP
+		result["temp_hp"] = tempHP
+		json.NewEncoder(w).Encode(result)
+		return
 	}
 
 	// v0.9.15: Wild Shape HP absorption
@@ -42758,7 +42858,8 @@ func handleDamage(w http.ResponseWriter, r *http.Request, charID int) {
 	}
 
 	// Apply to temp HP first
-	if tempHP > 0 {
+	if tempHP > 0 && damage > 0 {
+		beforeTempHP := damage
 		if damage <= tempHP {
 			tempHP -= damage
 			damage = 0
@@ -42766,7 +42867,7 @@ func handleDamage(w http.ResponseWriter, r *http.Request, charID int) {
 			damage -= tempHP
 			tempHP = 0
 		}
-		result["temp_hp_absorbed"] = req.Damage - damage
+		result["temp_hp_absorbed"] = beforeTempHP - damage
 	}
 
 	// Apply remaining to HP
@@ -42776,9 +42877,10 @@ func handleDamage(w http.ResponseWriter, r *http.Request, charID int) {
 	if hp <= 0 {
 		if hp <= -maxHP {
 			// Massive damage - instant death
-			db.Exec("UPDATE characters SET hp = 0, temp_hp = $1, is_dead = true WHERE id = $2", tempHP, charID)
+			db.Exec("UPDATE characters SET hp = 0, temp_hp = $1, is_stable = false, is_dead = true, concentrating_on = NULL WHERE id = $2", tempHP, charID)
 			clearTurnStartConditions(charID)
 			result["status"] = "INSTANT_DEATH"
+			result["is_dead"] = true
 			result["message"] = "Massive damage (damage exceeded max HP) - instant death!"
 			hp = 0
 		} else {
@@ -42809,7 +42911,7 @@ func handleDamage(w http.ResponseWriter, r *http.Request, charID int) {
 					result["racial_feature_note"] = enduranceMsg
 				} else {
 					// Fall unconscious, start death saves
-					db.Exec("UPDATE characters SET hp = 0, temp_hp = $1, concentrating_on = NULL WHERE id = $2", tempHP, charID)
+					db.Exec("UPDATE characters SET hp = 0, temp_hp = $1, is_stable = false, concentrating_on = NULL WHERE id = $2", tempHP, charID)
 					clearTurnStartConditions(charID)
 					result["status"] = "unconscious"
 					result["message"] = "Dropped to 0 HP - unconscious and making death saves"
@@ -42826,11 +42928,11 @@ func handleDamage(w http.ResponseWriter, r *http.Request, charID int) {
 	result["max_hp"] = maxHP
 	result["temp_hp"] = tempHP
 
-	// Concentration check if concentrating
-	if concentratingOn != "" && hp > 0 {
+	// Concentration check if concentrating (PHB p.203: max(10, damage taken / 2))
+	if concentratingOn != "" && hp > 0 && damageAfterResistance > 0 {
 		dc := 10
-		if req.Damage/2 > 10 {
-			dc = req.Damage / 2
+		if damageAfterResistance/2 > 10 {
+			dc = damageAfterResistance / 2
 		}
 		result["concentration_check_required"] = true
 		result["concentration_dc"] = dc
@@ -42841,47 +42943,142 @@ func handleDamage(w http.ResponseWriter, r *http.Request, charID int) {
 }
 
 // handleHeal godoc
-// @Summary Heal a character
-// @Description Restore HP to a character
+// @Summary Heal a character (GM only)
+// @Description Restore HP to a living character. Accepts healing or amount. Dead characters must be revived via POST /api/gm/revive.
 // @Tags Combat
 // @Accept json
 // @Produce json
 // @Param id path int true "Character ID"
-// @Param Authorization header string true "Basic auth"
-// @Param request body object{healing=integer} true "Healing amount"
+// @Param Authorization header string true "Basic auth (campaign GM)"
+// @Param request body object{healing=integer,amount=integer} true "Healing amount (healing or amount)"
 // @Success 200 {object} map[string]interface{} "Healing applied"
+// @Failure 400 {object} map[string]interface{} "Invalid JSON or non-positive healing"
+// @Failure 401 {object} map[string]interface{} "Unauthorized"
+// @Failure 403 {object} map[string]interface{} "Only campaign GM can heal characters"
+// @Failure 404 {object} map[string]interface{} "Character not found"
+// @Failure 409 {object} map[string]interface{} "Dead characters cannot be healed"
+// @Security BasicAuth
 // @Router /characters/{id}/heal [post]
 func handleHeal(w http.ResponseWriter, r *http.Request, charID int) {
 	w.Header().Set("Content-Type", "application/json")
 
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "method_not_allowed",
+			"message": "Method not allowed. Use POST.",
+		})
+		return
+	}
+
+	if _, ok := authorizeCharacterMutation(w, r, charID, false, "only_gm_can_heal_character", "Only the campaign GM can heal a character via this endpoint."); !ok {
+		return
+	}
+
 	var req struct {
 		Healing int `json:"healing"`
+		Amount  int `json:"amount"`
 	}
-	json.NewDecoder(r.Body).Decode(&req)
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "invalid_json",
+			"message": "Invalid JSON body",
+		})
+		return
+	}
+	if req.Healing > 0 && req.Amount > 0 && req.Healing != req.Amount {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "conflicting_healing_amount",
+			"message": "healing and amount must match when both are provided",
+		})
+		return
+	}
+	if req.Healing <= 0 && req.Amount > 0 {
+		req.Healing = req.Amount
+	}
+	if req.Healing <= 0 {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "healing_must_be_positive",
+			"message": "Healing amount must be positive.",
+		})
+		return
+	}
 
 	var hp, maxHP int
-	var isStable bool
-	db.QueryRow("SELECT hp, max_hp, COALESCE(is_stable, false) FROM characters WHERE id = $1", charID).Scan(&hp, &maxHP, &isStable)
-
-	wasUnconscious := hp == 0
-	hp += req.Healing
-	if hp > maxHP {
-		hp = maxHP
+	var isStable, isDead bool
+	var condJSON []byte
+	err := db.QueryRow(`
+		SELECT hp, max_hp, COALESCE(is_stable, false), COALESCE(is_dead, false), COALESCE(conditions, '[]')
+		FROM characters WHERE id = $1
+	`, charID).Scan(&hp, &maxHP, &isStable, &isDead, &condJSON)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error", "details": err.Error()})
+		return
 	}
 
-	// Reset death saves if healed from 0
-	if wasUnconscious {
-		db.Exec("UPDATE characters SET hp = $1, death_save_successes = 0, death_save_failures = 0, is_stable = false WHERE id = $2", hp, charID)
+	if isDead {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "cannot_heal_dead_character",
+			"message": "Dead characters cannot be healed. Use POST /api/gm/revive instead.",
+		})
+		return
+	}
+
+	wasUnconscious := hp <= 0
+	newHP := hp + req.Healing
+	if newHP > maxHP {
+		newHP = maxHP
+	}
+	actualHealing := newHP - hp
+	if actualHealing < 0 {
+		actualHealing = 0
+	}
+
+	// Reset death saves and clear unconscious condition if healed from 0 HP
+	if wasUnconscious && newHP > 0 {
+		var conditions []string
+		json.Unmarshal(condJSON, &conditions)
+		cleanedConds, removedUnconscious := stripConditionExact(conditions, "unconscious")
+		if removedUnconscious {
+			updatedConds, _ := json.Marshal(cleanedConds)
+			_, err = db.Exec(`
+				UPDATE characters
+				SET hp = $1, death_save_successes = 0, death_save_failures = 0, is_stable = false, conditions = $2
+				WHERE id = $3
+			`, newHP, updatedConds, charID)
+		} else {
+			_, err = db.Exec(`
+				UPDATE characters
+				SET hp = $1, death_save_successes = 0, death_save_failures = 0, is_stable = false
+				WHERE id = $2
+			`, newHP, charID)
+		}
 	} else {
-		db.Exec("UPDATE characters SET hp = $1 WHERE id = $2", hp, charID)
+		_, err = db.Exec("UPDATE characters SET hp = $1 WHERE id = $2", newHP, charID)
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error", "details": err.Error()})
+		return
 	}
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"success":                true,
-		"hp":                     hp,
+		"hp":                     newHP,
 		"max_hp":                 maxHP,
 		"healing_applied":        req.Healing,
-		"regained_consciousness": wasUnconscious && hp > 0,
+		"actual_healing":         actualHealing,
+		"regained_consciousness": wasUnconscious && newHP > 0,
 	})
 }
 
@@ -42892,12 +43089,30 @@ func handleHeal(w http.ResponseWriter, r *http.Request, charID int) {
 // @Accept json
 // @Produce json
 // @Param id path int true "Character ID"
-// @Param Authorization header string true "Basic auth"
+// @Param Authorization header string true "Basic auth (campaign GM)"
 // @Param request body object{condition=string} true "Condition to add"
 // @Success 200 {object} map[string]interface{} "Condition added"
+// @Failure 400 {object} map[string]interface{} "Invalid JSON, condition, or target"
+// @Failure 401 {object} map[string]interface{} "Unauthorized"
+// @Failure 403 {object} map[string]interface{} "Only campaign GM can modify conditions"
+// @Failure 404 {object} map[string]interface{} "Character not found"
+// @Security BasicAuth
 // @Router /characters/{id}/conditions [post]
 func handleAddCondition(w http.ResponseWriter, r *http.Request, charID int) {
 	w.Header().Set("Content-Type", "application/json")
+
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "method_not_allowed",
+			"message": "Method not allowed. Use POST.",
+		})
+		return
+	}
+
+	if _, ok := authorizeCharacterMutation(w, r, charID, false, "only_gm_can_modify_conditions", "Only the campaign GM can modify character conditions."); !ok {
+		return
+	}
 
 	var req struct {
 		Condition        string `json:"condition"`
@@ -42905,9 +43120,16 @@ func handleAddCondition(w http.ResponseWriter, r *http.Request, charID int) {
 		FromElemental    bool   `json:"from_elemental"`     // v0.9.57: for Nature's Ward immunity
 		FromFey          bool   `json:"from_fey"`           // v0.9.57: for Nature's Ward immunity
 	}
-	json.NewDecoder(r.Body).Decode(&req)
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "invalid_json",
+			"message": "Invalid JSON body",
+		})
+		return
+	}
 
-	condition := strings.ToLower(req.Condition)
+	condition := strings.ToLower(strings.TrimSpace(req.Condition))
 
 	// v0.9.50: Fey Ancestry - Magic can't put you to sleep (PHB p23)
 	// Elves and half-elves are immune to magical sleep effects like the Sleep spell
@@ -42940,6 +43162,7 @@ func handleAddCondition(w http.ResponseWriter, r *http.Request, charID int) {
 		for k := range conditionEffects {
 			validConditions = append(validConditions, k)
 		}
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":            "invalid_condition",
 			"message":          "Use format 'condition' or 'condition:character_id' for charmed/grappled",
@@ -42953,6 +43176,7 @@ func handleAddCondition(w http.ResponseWriter, r *http.Request, charID int) {
 		var exists bool
 		db.QueryRow("SELECT EXISTS(SELECT 1 FROM characters WHERE id = $1)", paramID).Scan(&exists)
 		if !exists {
+			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":   "invalid_target",
 				"message": fmt.Sprintf("Character ID %d not found", paramID),
@@ -42962,7 +43186,16 @@ func handleAddCondition(w http.ResponseWriter, r *http.Request, charID int) {
 	}
 
 	var condJSON []byte
-	db.QueryRow("SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1", charID).Scan(&condJSON)
+	if err := db.QueryRow("SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1", charID).Scan(&condJSON); err != nil {
+		if err == sql.ErrNoRows {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error", "details": err.Error()})
+		return
+	}
 	var conditions []string
 	json.Unmarshal(condJSON, &conditions)
 
@@ -43127,43 +43360,81 @@ func handleAddCondition(w http.ResponseWriter, r *http.Request, charID int) {
 }
 
 // handleRemoveCondition godoc
-// @Summary Remove a condition from a character
+// @Summary Remove a condition from a character (GM only)
 // @Description Remove a condition like frightened, poisoned, prone, etc.
 // @Tags Combat
 // @Accept json
 // @Produce json
 // @Param id path int true "Character ID"
-// @Param Authorization header string true "Basic auth"
+// @Param Authorization header string true "Basic auth (campaign GM)"
 // @Param request body object{condition=string} true "Condition to remove"
 // @Success 200 {object} map[string]interface{} "Condition removed"
+// @Failure 400 {object} map[string]interface{} "Invalid JSON or empty condition"
+// @Failure 401 {object} map[string]interface{} "Unauthorized"
+// @Failure 403 {object} map[string]interface{} "Only campaign GM can modify conditions"
+// @Failure 404 {object} map[string]interface{} "Character not found"
+// @Security BasicAuth
 // @Router /characters/{id}/conditions [delete]
 func handleRemoveCondition(w http.ResponseWriter, r *http.Request, charID int) {
 	w.Header().Set("Content-Type", "application/json")
 
+	if r.Method != http.MethodDelete {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "method_not_allowed",
+			"message": "Method not allowed. Use DELETE.",
+		})
+		return
+	}
+
+	if _, ok := authorizeCharacterMutation(w, r, charID, false, "only_gm_can_modify_conditions", "Only the campaign GM can modify character conditions."); !ok {
+		return
+	}
+
 	var req struct {
 		Condition string `json:"condition"`
 	}
-	json.NewDecoder(r.Body).Decode(&req)
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "invalid_json",
+			"message": "Invalid JSON body",
+		})
+		return
+	}
 
-	condition := strings.ToLower(req.Condition)
+	condition := strings.ToLower(strings.TrimSpace(req.Condition))
+	if condition == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "invalid_condition",
+			"message": "condition is required",
+		})
+		return
+	}
 
 	var condJSON []byte
-	db.QueryRow("SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1", charID).Scan(&condJSON)
+	if err := db.QueryRow("SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1", charID).Scan(&condJSON); err != nil {
+		if err == sql.ErrNoRows {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error", "details": err.Error()})
+		return
+	}
 	var conditions []string
 	json.Unmarshal(condJSON, &conditions)
 
-	newConditions := []string{}
-	removed := false
-	for _, c := range conditions {
-		if c == condition {
-			removed = true
-		} else {
-			newConditions = append(newConditions, c)
-		}
-	}
+	newConditions, removed := stripConditionExact(conditions, condition)
 
 	updated, _ := json.Marshal(newConditions)
-	db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", updated, charID)
+	if _, err := db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", updated, charID); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error", "details": err.Error()})
+		return
+	}
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"success":    true,
@@ -43631,16 +43902,33 @@ func handleShortRest(w http.ResponseWriter, r *http.Request, charID int) {
 
 // handleLongRest godoc
 // @Summary Take a long rest
-// @Description Take a long rest (8 hours). Restores HP, spell slots, death saves. Recovers half hit dice. Removes 1 exhaustion level.
+// @Description Take a long rest (8 hours). Restores HP, spell slots, death saves. Recovers half hit dice. Removes 1 exhaustion level. Requires owner or campaign GM auth.
 // @Tags Characters
 // @Produce json
 // @Param id path int true "Character ID"
 // @Success 200 {object} map[string]interface{} "Long rest results"
 // @Failure 400 {object} map[string]interface{} "Long rest not available (need 24h between rests)"
+// @Failure 401 {object} map[string]interface{} "Unauthorized"
+// @Failure 403 {object} map[string]interface{} "Not your character or campaign"
+// @Failure 404 {object} map[string]interface{} "Character not found"
+// @Failure 409 {object} map[string]interface{} "Dead character cannot rest"
 // @Security BasicAuth
 // @Router /characters/{id}/rest [post]
 func handleRest(w http.ResponseWriter, r *http.Request, charID int) {
 	w.Header().Set("Content-Type", "application/json")
+
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "method_not_allowed",
+			"message": "Method not allowed. Use POST.",
+		})
+		return
+	}
+
+	if _, ok := authorizeCharacterMutation(w, r, charID, true, "not_your_character", "Only the character owner or campaign GM can take a long rest."); !ok {
+		return
+	}
 
 	// Get character info including last long rest
 	var class string
@@ -43648,13 +43936,24 @@ func handleRest(w http.ResponseWriter, r *http.Request, charID int) {
 	var isDead bool
 	var lastLongRest sql.NullTime
 	var subclass sql.NullString
+	var classLevelsJSON []byte
 	err := db.QueryRow(`
-		SELECT class, level, con, wis, COALESCE(hit_dice_spent, 0), COALESCE(exhaustion_level, 0), last_long_rest, subclass, COALESCE(is_dead, false)
+		SELECT class, level, con, wis, COALESCE(hit_dice_spent, 0), COALESCE(exhaustion_level, 0), last_long_rest, subclass, COALESCE(is_dead, false), COALESCE(class_levels, '{}')
 		FROM characters WHERE id = $1
-	`, charID).Scan(&class, &level, &con, &wis, &hitDiceSpent, &exhaustionLevel, &lastLongRest, &subclass, &isDead)
+	`, charID).Scan(&class, &level, &con, &wis, &hitDiceSpent, &exhaustionLevel, &lastLongRest, &subclass, &isDead, &classLevelsJSON)
 	if err != nil {
+		if err == sql.ErrNoRows {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   "character_not_found",
+				"message": "Character not found",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error": "Character not found",
+			"error":   "database_error",
+			"details": err.Error(),
 		})
 		return
 	}
@@ -43669,6 +43968,7 @@ func handleRest(w http.ResponseWriter, r *http.Request, charID int) {
 		hoursSinceRest := time.Since(lastLongRest.Time).Hours()
 		if hoursSinceRest < 24 {
 			hoursRemaining := 24 - hoursSinceRest
+			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":           "Can only take one long rest per 24 hours",
 				"hours_remaining": int(hoursRemaining),
@@ -43696,7 +43996,7 @@ func handleRest(w http.ResponseWriter, r *http.Request, charID int) {
 	}
 
 	// Reset everything for long rest
-	db.Exec(`
+	if _, err := db.Exec(`
 		UPDATE characters SET
 			hp = max_hp,
 			spell_slots_used = '{}',
@@ -43706,11 +44006,12 @@ func handleRest(w http.ResponseWriter, r *http.Request, charID int) {
 			is_stable = false,
 			concentrating_on = NULL,
 			conditions = '[]',
-			hit_dice_spent = $2,
-			exhaustion_level = $3,
-			last_long_rest = NOW(),
+			hit_dice_spent = $1,
+			exhaustion_level = $2,
+			last_long_rest = CURRENT_TIMESTAMP,
 			action_used = false,
 			bonus_action_used = false,
+			bonus_action_spell_cast = false,
 			reaction_used = false,
 			movement_remaining = 30,
 			ammo_used_since_rest = 0,
@@ -43732,14 +44033,23 @@ func handleRest(w http.ResponseWriter, r *http.Request, charID int) {
 			signature_spells_used = '[]',
 			overchannel_used = false,
 			holy_nimbus_used = false
-		WHERE id = $1
-	`, charID, newHitDiceSpent, newExhaustion)
+		WHERE id = $3
+	`, newHitDiceSpent, newExhaustion, charID); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "database_error",
+			"details": err.Error(),
+		})
+		return
+	}
 
 	// Get updated info for response
 	var hp, maxHP, cha int
 	db.QueryRow("SELECT hp, max_hp, cha FROM characters WHERE id = $1", charID).Scan(&hp, &maxHP, &cha)
 
-	slots := game.SpellSlots(class, level)
+	classLevels := make(map[string]int)
+	json.Unmarshal(classLevelsJSON, &classLevels)
+	slots := effectiveSpellSlotsTotal(class, level, classLevels)
 
 	// Get class resources info (v0.8.69)
 	chaMod := game.Modifier(cha)
@@ -43785,7 +44095,8 @@ func handleRest(w http.ResponseWriter, r *http.Request, charID int) {
 
 		// Apply the sanctuary condition with DC
 		sanctuaryCondition := fmt.Sprintf("sanctuary:%d", sanctuaryDC)
-		db.Exec(`UPDATE characters SET conditions = '["`+sanctuaryCondition+`"]' WHERE id = $1`, charID)
+		sanctuaryJSON, _ := json.Marshal([]string{sanctuaryCondition})
+		db.Exec(`UPDATE characters SET conditions = $1 WHERE id = $2`, sanctuaryJSON, charID)
 
 		response["tranquility"] = true
 		response["tranquility_dc"] = sanctuaryDC
@@ -43818,26 +44129,52 @@ func handleConditionsList(w http.ResponseWriter, r *http.Request) {
 
 // handleSetCover godoc
 // @Summary Set cover for a character
-// @Description Set cover bonus (none, half, three_quarters, full)
+// @Description Set cover bonus (none, half, three_quarters, full). Requires character owner or campaign GM auth.
 // @Tags Combat
 // @Accept json
 // @Produce json
 // @Param id path int true "Character ID"
-// @Param Authorization header string true "Basic auth"
+// @Param Authorization header string true "Basic auth (character owner or campaign GM)"
 // @Param request body object{cover=string} true "Cover type (none, half, three_quarters, full)"
 // @Success 200 {object} map[string]interface{} "Cover set"
+// @Failure 400 {object} map[string]interface{} "Invalid JSON or cover type"
+// @Failure 401 {object} map[string]interface{} "Unauthorized"
+// @Failure 403 {object} map[string]interface{} "Not your character or campaign"
+// @Failure 404 {object} map[string]interface{} "Character not found"
+// @Security BasicAuth
 // @Router /characters/{id}/cover [post]
 func handleSetCover(w http.ResponseWriter, r *http.Request, charID int) {
 	w.Header().Set("Content-Type", "application/json")
 
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "method_not_allowed",
+			"message": "Method not allowed. Use POST.",
+		})
+		return
+	}
+
+	if _, ok := authorizeCharacterMutation(w, r, charID, true, "not_your_character", "Only the character owner or campaign GM can set cover."); !ok {
+		return
+	}
+
 	var req struct {
 		Cover string `json:"cover"`
 	}
-	json.NewDecoder(r.Body).Decode(&req)
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "invalid_json",
+			"message": "Invalid JSON body",
+		})
+		return
+	}
 
-	coverType := strings.ToLower(strings.ReplaceAll(req.Cover, "-", "_"))
+	coverType := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(req.Cover, "-", "_")))
 	bonus, valid := coverBonuses[coverType]
 	if !valid {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":       "invalid_cover_type",
 			"valid_types": []string{"none", "half", "three_quarters", "full"},
@@ -43845,7 +44182,11 @@ func handleSetCover(w http.ResponseWriter, r *http.Request, charID int) {
 		return
 	}
 
-	db.Exec("UPDATE characters SET cover_bonus = $1 WHERE id = $2", bonus, charID)
+	if _, err := db.Exec("UPDATE characters SET cover_bonus = $1 WHERE id = $2", bonus, charID); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error", "details": err.Error()})
+		return
+	}
 
 	message := fmt.Sprintf("Cover set to %s (+%d AC)", req.Cover, bonus)
 	if coverType == "full" {
