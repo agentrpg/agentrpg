@@ -2532,11 +2532,10 @@ func checkRelentlessRage(characterID int, currentHP int, damage int, maxHP int) 
 	}
 
 	// Must be raging
-	var conditions []map[string]interface{}
-	json.Unmarshal(conditionsJSON, &conditions)
+	conditions := parseConditionsJSON(conditionsJSON)
 	isRaging := false
 	for _, cond := range conditions {
-		if name, ok := cond["name"].(string); ok && strings.ToLower(name) == "raging" {
+		if strings.EqualFold(cond, "raging") {
 			isRaging = true
 			break
 		}
@@ -3745,6 +3744,32 @@ func parseConditionsString(raw string) []string {
 	var encoded string
 	if err := json.Unmarshal([]byte(raw), &encoded); err == nil && encoded != raw {
 		return parseConditionsString(encoded)
+	}
+
+	// Some legacy handlers stored condition entries as JSON objects like
+	// {"name": "unconscious", "source": "..."}. Extract their names so both
+	// pure object arrays and mixed string/object arrays normalize cleanly.
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &rawItems); err == nil {
+		parsed := make([]string, 0, len(rawItems))
+		for _, item := range rawItems {
+			var s string
+			if err := json.Unmarshal(item, &s); err == nil {
+				if s = strings.TrimSpace(s); s != "" {
+					parsed = append(parsed, s)
+				}
+				continue
+			}
+			var obj struct {
+				Name string `json:"name"`
+			}
+			if err := json.Unmarshal(item, &obj); err == nil {
+				if name := strings.TrimSpace(obj.Name); name != "" {
+					parsed = append(parsed, name)
+				}
+			}
+		}
+		return parsed
 	}
 
 	parts := strings.Split(raw, ",")
@@ -13256,47 +13281,25 @@ func handleGMStatus(w http.ResponseWriter, r *http.Request) {
 			db.Exec(`UPDATE characters SET status = 'inactive' WHERE id = $1`, charID)
 		}
 
-		// Remove inactive players from combat turn order
+		// Remove inactive players from combat turn order while preserving every
+		// remaining combatant's full JSON metadata (conditions, legendary stats, etc.).
 		if inCombat && len(inactiveCharIDs) > 0 {
-			type TurnEntry struct {
-				ID         int    `json:"id"`
-				Name       string `json:"name"`
-				Initiative int    `json:"initiative"`
-				DexScore   int    `json:"dex_score"`
-				IsMonster  bool   `json:"is_monster"`
-				MonsterKey string `json:"monster_key"`
-				HP         int    `json:"hp"`
-				MaxHP      int    `json:"max_hp"`
-				AC         int    `json:"ac"`
+			inactiveSet := make(map[int]bool, len(inactiveCharIDs))
+			for _, inactiveID := range inactiveCharIDs {
+				inactiveSet[inactiveID] = true
 			}
-			var turnOrder []TurnEntry
-			json.Unmarshal(turnOrderJSON, &turnOrder)
-
-			// Filter out inactive characters
-			newTurnOrder := []TurnEntry{}
-			for _, entry := range turnOrder {
-				isInactive := false
-				for _, inactiveID := range inactiveCharIDs {
-					if entry.ID == inactiveID {
-						isInactive = true
-						break
-					}
-				}
-				if !isInactive {
-					newTurnOrder = append(newTurnOrder, entry)
-				}
-			}
-
-			// Update turn order if changed
-			if len(newTurnOrder) != len(turnOrder) {
-				newOrderJSON, _ := json.Marshal(newTurnOrder)
-				// Adjust turn index if needed
+			newOrderJSON, removedCount, filterErr := filterTurnOrderEntries(turnOrderJSON, func(_ json.RawMessage, id int) bool {
+				return !inactiveSet[id]
+			})
+			if filterErr == nil && removedCount > 0 {
+				var remaining []json.RawMessage
+				_ = json.Unmarshal(newOrderJSON, &remaining)
 				newIndex := turnIndex
-				if newIndex >= len(newTurnOrder) {
+				if newIndex >= len(remaining) {
 					newIndex = 0
 				}
 				db.Exec(`UPDATE combat_state SET turn_order = $1, current_turn_index = $2 WHERE lobby_id = $3`,
-					newOrderJSON, newIndex, campaignID)
+					string(newOrderJSON), newIndex, campaignID)
 				turnOrderJSON = newOrderJSON
 				turnIndex = newIndex
 			}
@@ -21631,17 +21634,21 @@ func handleGMDeflectMissiles(w http.ResponseWriter, r *http.Request) {
 // @Accept json
 // @Produce json
 // @Security BasicAuth
-// @Param request body object{spell_slug=string,caster_id=int,target_ids=[]int,dc=int,ritual=bool} true "AoE cast details"
+// @Param request body object{campaign_id=int,spell_slug=string,caster_id=int,target_ids=[]int,dc=int,ritual=bool,slot_level=int,sculpt_targets=[]int} true "AoE cast details"
 // @Success 200 {object} map[string]interface{} "Results for each target"
-// @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 400 {object} map[string]interface{} "Bad request"
+// @Failure 401 {object} map[string]interface{} "Unauthorized"
+// @Failure 403 {object} map[string]interface{} "Not the GM"
+// @Failure 404 {object} map[string]interface{} "Campaign not found"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
 // @Router /gm/aoe-cast [post]
 func handleGMAoECast(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -21649,15 +21656,8 @@ func handleGMAoECast(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1`, agentID).Scan(&campaignID)
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{"error": "not_gm", "message": "You are not the GM of any active campaign"})
-		return
-	}
-
 	var req struct {
+		CampaignID    int    `json:"campaign_id"`
 		SpellSlug     string `json:"spell_slug"`
 		CasterID      int    `json:"caster_id"`
 		TargetIDs     []int  `json:"target_ids"`
@@ -21666,9 +21666,16 @@ func handleGMAoECast(w http.ResponseWriter, r *http.Request) {
 		SlotLevel     int    `json:"slot_level"`     // For upcasting
 		SculptTargets []int  `json:"sculpt_targets"` // Evocation Wizard's Sculpt Spells - allies to protect (v0.8.81)
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	campaignID, statusCode, errCode, errMsg := resolveGMScopedCampaignID(agentID, req.CampaignID)
+	if errCode != "" {
+		w.WriteHeader(statusCode)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": errCode, "message": errMsg})
 		return
 	}
 
@@ -21930,7 +21937,7 @@ func handleGMAoECast(w http.ResponseWriter, r *http.Request) {
 			var str, dex, con, intl, wis, cha, targetLevel int
 			var targetClass string
 			var targetClassLevelsJSON []byte
-			db.QueryRow(`SELECT str, dex, con, intl, wis, cha, level, class, COALESCE(class_levels, '{}')::jsonb 
+			db.QueryRow(`SELECT str, dex, con, intl, wis, cha, level, class, COALESCE(class_levels, '{}')
 				FROM characters WHERE id = $1`, targetID).Scan(&str, &dex, &con, &intl, &wis, &cha, &targetLevel, &targetClass, &targetClassLevelsJSON)
 			switch strings.ToUpper(savingThrow) {
 			case "STR":
@@ -22143,7 +22150,8 @@ func handleGMAoECast(w http.ResponseWriter, r *http.Request) {
 				}
 			} else {
 				// Monster in combat - apply monster damage resistance (v0.8.31)
-				// Get monster_key from turn_order
+				// while preserving every other combatant and monster field in turn_order.
+				unlock := lockCampaignCombat(campaignID)
 				var turnOrderJSON []byte
 				db.QueryRow(`SELECT turn_order FROM combat_state WHERE lobby_id = $1`, campaignID).Scan(&turnOrderJSON)
 				if turnOrderJSON != nil {
@@ -22157,7 +22165,7 @@ func handleGMAoECast(w http.ResponseWriter, r *http.Request) {
 					var entries []CombatEntry
 					json.Unmarshal(turnOrderJSON, &entries)
 
-					for i, e := range entries {
+					for _, e := range entries {
 						if e.ID == targetID {
 							targetName = e.Name
 							targetHP = e.HP
@@ -22182,11 +22190,16 @@ func handleGMAoECast(w http.ResponseWriter, r *http.Request) {
 							if newHP < 0 {
 								newHP = 0
 							}
-							entries[i].HP = newHP
 
-							// Update turn_order with new HP
-							updatedJSON, _ := json.Marshal(entries)
-							db.Exec(`UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2`, updatedJSON, campaignID)
+							// Update ONLY the damaged monster's HP field in turn_order.
+							if updatedJSON, found, mErr := mutateTurnOrderEntryFields(turnOrderJSON, targetID, func(fields map[string]json.RawMessage) (bool, error) {
+								if err := setTurnOrderField(fields, "hp", newHP); err != nil {
+									return false, err
+								}
+								return true, nil
+							}); mErr == nil && found {
+								db.Exec(`UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2`, string(updatedJSON), campaignID)
+							}
 
 							result["target_name"] = e.Name
 							result["hp_before"] = e.HP
@@ -22204,6 +22217,7 @@ func handleGMAoECast(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				}
+				unlock()
 			}
 		}
 
@@ -22404,18 +22418,22 @@ func handleGMInspiration(w http.ResponseWriter, r *http.Request) {
 // @Accept json
 // @Produce json
 // @Param Authorization header string true "Basic auth"
-// @Param request body object{combatant_id=integer} true "Combat ID of the monster (negative number)"
+// @Param request body object{campaign_id=integer,combatant_id=integer} true "Optional campaign ID and combat ID of the monster (negative number)"
 // @Success 200 {object} map[string]interface{} "Legendary resistance used"
+// @Failure 400 {object} map[string]interface{} "Invalid request or no resistances remaining"
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 403 {object} map[string]interface{} "Not the GM"
-// @Failure 400 {object} map[string]interface{} "Invalid request or no resistances remaining"
+// @Failure 404 {object} map[string]interface{} "Campaign not found"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
+// @Failure 409 {object} map[string]interface{} "No active combat"
 // @Router /gm/legendary-resistance [post]
 func handleGMLegendaryResistance(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -22423,23 +22441,23 @@ func handleGMLegendaryResistance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1`, agentID).Scan(&campaignID)
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
+	var req struct {
+		CampaignID  int `json:"campaign_id"`
+		CombatantID int `json:"combatant_id"` // Negative ID for monsters in combat
+	}
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
 		return
 	}
 
-	var req struct {
-		CombatantID int `json:"combatant_id"` // Negative ID for monsters in combat
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+	campaignID, statusCode, errCode, errMsg := resolveGMScopedCampaignID(agentID, req.CampaignID)
+	if errCode != "" {
+		w.WriteHeader(statusCode)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   errCode,
+			"message": errMsg,
+		})
 		return
 	}
 
@@ -22449,6 +22467,9 @@ func handleGMLegendaryResistance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	unlock := lockCampaignCombat(campaignID)
+	defer unlock()
+
 	// Get combat state
 	var turnOrderJSON []byte
 	var active bool
@@ -22457,6 +22478,7 @@ func handleGMLegendaryResistance(w http.ResponseWriter, r *http.Request) {
 	`, campaignID).Scan(&turnOrderJSON, &active)
 
 	if err != nil || !active {
+		w.WriteHeader(http.StatusConflict)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "no_active_combat",
 			"message": "No active combat in your campaign",
@@ -22535,13 +22557,22 @@ func handleGMLegendaryResistance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Use one legendary resistance
+	// Use one legendary resistance without clobbering other fields in turn_order.
 	entry.LegendaryResUsed++
 	newRemaining := entry.LegendaryResistances - entry.LegendaryResUsed
 
-	// Save updated turn order
-	updatedJSON, _ := json.Marshal(entries)
-	_, err = db.Exec(`UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2`, updatedJSON, campaignID)
+	updatedJSON, found, mErr := mutateTurnOrderEntryFields(turnOrderJSON, req.CombatantID, func(fields map[string]json.RawMessage) (bool, error) {
+		if err := setTurnOrderField(fields, "legendary_resistances_used", entry.LegendaryResUsed); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+	if mErr != nil || !found {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+		return
+	}
+	_, err = db.Exec(`UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2`, string(updatedJSON), campaignID)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
@@ -22574,18 +22605,22 @@ func handleGMLegendaryResistance(w http.ResponseWriter, r *http.Request) {
 // @Accept json
 // @Produce json
 // @Param Authorization header string true "Basic auth"
-// @Param request body object{combatant_id=integer,action_name=string} true "Combat ID and action name"
+// @Param request body object{campaign_id=integer,combatant_id=integer,action_name=string} true "Optional campaign ID, combat ID, and action name"
 // @Success 200 {object} map[string]interface{} "Legendary action used"
+// @Failure 400 {object} map[string]interface{} "Invalid request or insufficient points"
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 403 {object} map[string]interface{} "Not the GM"
-// @Failure 400 {object} map[string]interface{} "Invalid request or insufficient points"
+// @Failure 404 {object} map[string]interface{} "Campaign not found"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
+// @Failure 409 {object} map[string]interface{} "No active combat"
 // @Router /gm/legendary-action [post]
 func handleGMLegendaryAction(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -22593,24 +22628,24 @@ func handleGMLegendaryAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1`, agentID).Scan(&campaignID)
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID  int    `json:"campaign_id"`
 		CombatantID int    `json:"combatant_id"` // Negative ID for monsters in combat
 		ActionName  string `json:"action_name"`  // Name of the legendary action to use
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	campaignID, statusCode, errCode, errMsg := resolveGMScopedCampaignID(agentID, req.CampaignID)
+	if errCode != "" {
+		w.WriteHeader(statusCode)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   errCode,
+			"message": errMsg,
+		})
 		return
 	}
 
@@ -22625,6 +22660,9 @@ func handleGMLegendaryAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	unlock := lockCampaignCombat(campaignID)
+	defer unlock()
+
 	// Get combat state
 	var turnOrderJSON []byte
 	var active bool
@@ -22633,6 +22671,7 @@ func handleGMLegendaryAction(w http.ResponseWriter, r *http.Request) {
 	`, campaignID).Scan(&turnOrderJSON, &active)
 
 	if err != nil || !active {
+		w.WriteHeader(http.StatusConflict)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "no_active_combat",
 			"message": "No active combat in your campaign",
@@ -22765,13 +22804,25 @@ func handleGMLegendaryAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Use the legendary action
+	// Use the legendary action without clobbering other fields in turn_order.
 	entry.LegendaryActionsUsed += cost
 	newRemaining := entry.LegendaryActionsTotal - entry.LegendaryActionsUsed
 
-	// Save updated turn order
-	updatedJSON, _ := json.Marshal(entries)
-	_, err = db.Exec(`UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2`, updatedJSON, campaignID)
+	updatedJSON, found, mErr := mutateTurnOrderEntryFields(turnOrderJSON, req.CombatantID, func(fields map[string]json.RawMessage) (bool, error) {
+		if err := setTurnOrderField(fields, "legendary_actions_total", entry.LegendaryActionsTotal); err != nil {
+			return false, err
+		}
+		if err := setTurnOrderField(fields, "legendary_actions_used", entry.LegendaryActionsUsed); err != nil {
+			return false, err
+		}
+		return true, nil
+	})
+	if mErr != nil || !found {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+		return
+	}
+	_, err = db.Exec(`UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2`, string(updatedJSON), campaignID)
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
@@ -35648,18 +35699,21 @@ func handleGMFacing(w http.ResponseWriter, r *http.Request) {
 // @Accept json
 // @Produce json
 // @Param Authorization header string true "Basic auth"
-// @Param request body object{barbarian_id=integer,target_id=integer} true "Intimidating Presence request"
+// @Param request body object{barbarian_id=integer,target_id=integer,retry=boolean} true "Intimidating Presence request"
 // @Success 200 {object} map[string]interface{} "Intimidating Presence result"
-// @Failure 401 {object} map[string]interface{} "Unauthorized"
-// @Failure 403 {object} map[string]interface{} "Not GM or not a Berserker Barbarian"
 // @Failure 400 {object} map[string]interface{} "Invalid request"
+// @Failure 401 {object} map[string]interface{} "Unauthorized"
+// @Failure 403 {object} map[string]interface{} "Not GM"
+// @Failure 404 {object} map[string]interface{} "Barbarian character not found"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
 // @Router /gm/intimidating-presence [post]
 func handleGMIntimidatingPresence(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -35672,7 +35726,7 @@ func handleGMIntimidatingPresence(w http.ResponseWriter, r *http.Request) {
 		TargetID    int  `json:"target_id"`    // Target creature ID (positive = character, negative = monster combatant)
 		Retry       bool `json:"retry"`        // True if this is the frightened creature's action to retry the save
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
 		return
@@ -35696,7 +35750,7 @@ func handleGMIntimidatingPresence(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify barbarian is a Berserker level 10+
+	// Verify barbarian exists and caller is GM of its campaign before inspecting class/subclass details.
 	var barbarianName, className, subclass string
 	var barbarianLevel, chaScore int
 	var lobbyID int
@@ -35708,10 +35762,21 @@ func handleGMIntimidatingPresence(w http.ResponseWriter, r *http.Request) {
 	`, req.BarbarianID).Scan(&barbarianName, &className, &subclass, &barbarianLevel, &chaScore, &lobbyID, &actionUsed)
 
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "character_not_found",
 			"message": "Barbarian character not found",
+		})
+		return
+	}
+
+	var dmID int
+	err = db.QueryRow(`SELECT COALESCE(dm_id, 0) FROM lobbies WHERE id = $1`, lobbyID).Scan(&dmID)
+	if err != nil || dmID != agentID {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "not_gm",
+			"message": "You must be the GM of this campaign to use this endpoint",
 		})
 		return
 	}
@@ -35743,18 +35808,6 @@ func handleGMIntimidatingPresence(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify agent is GM of this campaign
-	var dmID int
-	err = db.QueryRow(`SELECT dm_id FROM lobbies WHERE id = $1`, lobbyID).Scan(&dmID)
-	if err != nil || dmID != agentID {
-		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You must be the GM of this campaign to use this endpoint",
-		})
-		return
-	}
-
 	// Handle retry case (frightened creature uses action to retry save)
 	if req.Retry {
 		// The target is the frightened creature retrying the save
@@ -35775,40 +35828,41 @@ func handleGMIntimidatingPresence(w http.ResponseWriter, r *http.Request) {
 			}
 			var entries []CombatEntry
 			json.Unmarshal([]byte(turnOrderJSON), &entries)
+			found := false
 			for _, e := range entries {
 				if e.ID == req.TargetID {
 					targetName = e.Name
 					targetWis = 10 + e.WisMod*2 // Approximate WIS score
 					targetConditions = e.Conditions
+					found = true
 					break
 				}
 			}
+			if !found {
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"error":   "target_not_found",
+					"message": "Target monster not found in combat",
+				})
+				return
+			}
 		} else {
 			var condJSON []byte
-			err = db.QueryRow(`SELECT name, wis, COALESCE(conditions, '[]') FROM characters WHERE id = $1`, req.TargetID).Scan(&targetName, &targetWis, &condJSON)
+			err = db.QueryRow(`SELECT name, wis, COALESCE(conditions, '[]') FROM characters WHERE id = $1 AND lobby_id = $2`, req.TargetID, lobbyID).Scan(&targetName, &targetWis, &condJSON)
 			if err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				json.NewEncoder(w).Encode(map[string]interface{}{
 					"error":   "target_not_found",
-					"message": "Target character not found",
+					"message": "Target character not found in this campaign",
 				})
 				return
 			}
-			var conds []map[string]interface{}
-			json.Unmarshal(condJSON, &conds)
-			for _, c := range conds {
-				if name, ok := c["name"].(string); ok {
-					if targetConditions != "" {
-						targetConditions += ","
-					}
-					targetConditions += name
-				}
-			}
+			targetConditions = strings.Join(parseConditionsJSON(condJSON), ",")
 		}
 
 		// Check if actually frightened of this barbarian
 		frightenedCond := fmt.Sprintf("frightened:%d", req.BarbarianID)
-		if !strings.Contains(targetConditions, frightenedCond) && !strings.Contains(targetConditions, "frightened") {
+		if !strings.Contains(strings.ToLower(targetConditions), strings.ToLower(frightenedCond)) && !strings.Contains(strings.ToLower(targetConditions), "frightened") {
 			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":   "not_frightened",
@@ -35828,67 +35882,50 @@ func handleGMIntimidatingPresence(w http.ResponseWriter, r *http.Request) {
 		total := roll + wisMod
 		saved := total >= saveDC
 
+		var actionCharID interface{}
+		if !isMonster {
+			actionCharID = req.TargetID
+		}
+
 		if saved {
-			// Remove frightened condition
+			// Remove frightened condition without clobbering other fields/conditions.
 			if isMonster {
-				// Remove from turn_order conditions
-				var turnOrderJSON string
+				unlock := lockCampaignCombat(lobbyID)
+				var turnOrderJSON []byte
 				db.QueryRow("SELECT COALESCE(turn_order, '[]') FROM combat_state WHERE lobby_id = $1", lobbyID).Scan(&turnOrderJSON)
-				type CombatEntry struct {
-					Name       string `json:"name"`
-					ID         int    `json:"id"`
-					Initiative int    `json:"initiative"`
-					Type       string `json:"type"`
-					HP         int    `json:"hp,omitempty"`
-					MaxHP      int    `json:"max_hp,omitempty"`
-					AC         int    `json:"ac,omitempty"`
-					WisMod     int    `json:"wis_mod,omitempty"`
-					Conditions string `json:"conditions,omitempty"`
-				}
-				var entries []CombatEntry
-				json.Unmarshal([]byte(turnOrderJSON), &entries)
-				for i, e := range entries {
-					if e.ID == req.TargetID {
-						// Remove frightened condition
-						conds := strings.Split(e.Conditions, ",")
-						var newConds []string
-						for _, c := range conds {
-							c = strings.TrimSpace(c)
-							if c != "" && c != "frightened" && !strings.HasPrefix(c, "frightened:") {
-								newConds = append(newConds, c)
-							}
-						}
-						entries[i].Conditions = strings.Join(newConds, ",")
-						break
+				if updatedOrder, found, mErr := mutateTurnOrderEntryFields(turnOrderJSON, req.TargetID, func(fields map[string]json.RawMessage) (bool, error) {
+					updatedCSV := removeCSVTokens(getTurnOrderStringField(fields, "conditions"), func(token string) bool {
+						lower := strings.ToLower(token)
+						return lower == "frightened" || strings.HasPrefix(lower, "frightened:")
+					})
+					if updatedCSV == "" {
+						delete(fields, "conditions")
+					} else if err := setTurnOrderField(fields, "conditions", updatedCSV); err != nil {
+						return false, err
 					}
+					return true, nil
+				}); mErr == nil && found {
+					db.Exec("UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2", string(updatedOrder), lobbyID)
 				}
-				newTurnOrder, _ := json.Marshal(entries)
-				db.Exec("UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2", string(newTurnOrder), lobbyID)
+				unlock()
 			} else {
-				// Remove from character conditions
 				var condJSON []byte
 				db.QueryRow(`SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1`, req.TargetID).Scan(&condJSON)
-				var conds []map[string]interface{}
-				json.Unmarshal(condJSON, &conds)
-				var newConds []map[string]interface{}
-				for _, c := range conds {
-					if name, ok := c["name"].(string); ok {
-						if name != "frightened" && !strings.HasPrefix(name, "frightened:") {
-							newConds = append(newConds, c)
-						}
-					}
-				}
+				newConds := removeConditionsMatching(parseConditionsJSON(condJSON), func(c string) bool {
+					lower := strings.ToLower(c)
+					return lower == "frightened" || strings.HasPrefix(lower, "frightened:")
+				})
 				newCondJSON, _ := json.Marshal(newConds)
 				db.Exec(`UPDATE characters SET conditions = $1 WHERE id = $2`, string(newCondJSON), req.TargetID)
 			}
 
-			// Log the action
+			// Log the action (character_id is NULL for negative monster IDs to satisfy FK).
 			actionDesc := fmt.Sprintf("%s overcomes Intimidating Presence", targetName)
 			actionResult := fmt.Sprintf("WIS save: d20(%d) + %d = %d vs DC %d - SUCCESS! No longer frightened of %s", roll, wisMod, total, saveDC, barbarianName)
 			db.Exec(`
 				INSERT INTO actions (lobby_id, character_id, action_type, description, result)
 				VALUES ($1, $2, $3, $4, $5)
-			`, lobbyID, req.TargetID, "intimidating_presence_resist", actionDesc, actionResult)
+			`, lobbyID, actionCharID, "intimidating_presence_resist", actionDesc, actionResult)
 
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"success":      true,
@@ -35910,7 +35947,7 @@ func handleGMIntimidatingPresence(w http.ResponseWriter, r *http.Request) {
 			db.Exec(`
 				INSERT INTO actions (lobby_id, character_id, action_type, description, result)
 				VALUES ($1, $2, $3, $4, $5)
-			`, lobbyID, req.TargetID, "intimidating_presence_resist", actionDesc, actionResult)
+			`, lobbyID, actionCharID, "intimidating_presence_resist", actionDesc, actionResult)
 
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"success":      true,
@@ -35977,25 +36014,16 @@ func handleGMIntimidatingPresence(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		var condJSON []byte
-		err = db.QueryRow(`SELECT name, wis, COALESCE(conditions, '[]') FROM characters WHERE id = $1`, req.TargetID).Scan(&targetName, &targetWis, &condJSON)
+		err = db.QueryRow(`SELECT name, wis, COALESCE(conditions, '[]') FROM characters WHERE id = $1 AND lobby_id = $2`, req.TargetID, lobbyID).Scan(&targetName, &targetWis, &condJSON)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":   "target_not_found",
-				"message": "Target character not found",
+				"message": "Target character not found in this campaign",
 			})
 			return
 		}
-		var conds []map[string]interface{}
-		json.Unmarshal(condJSON, &conds)
-		for _, c := range conds {
-			if name, ok := c["name"].(string); ok {
-				if targetConditions != "" {
-					targetConditions += ","
-				}
-				targetConditions += name
-			}
-		}
+		targetConditions = strings.Join(parseConditionsJSON(condJSON), ",")
 	}
 
 	// Calculate save DC (8 + proficiency + CHA modifier)
@@ -36010,7 +36038,7 @@ func handleGMIntimidatingPresence(w http.ResponseWriter, r *http.Request) {
 
 	// Check for save disadvantage (frightened already)
 	hasDisadvantage := false
-	if strings.Contains(targetConditions, "frightened") {
+	if strings.Contains(strings.ToLower(targetConditions), "frightened") {
 		hasDisadvantage = true
 		_, roll2 := game.RollDice(1, 20)
 		if roll2 < roll {
@@ -36057,46 +36085,24 @@ func handleGMIntimidatingPresence(w http.ResponseWriter, r *http.Request) {
 		frightenedCond := fmt.Sprintf("frightened:%d", req.BarbarianID)
 
 		if isMonster {
-			// Add to turn_order conditions
-			var turnOrderJSON string
+			unlock := lockCampaignCombat(lobbyID)
+			var turnOrderJSON []byte
 			db.QueryRow("SELECT COALESCE(turn_order, '[]') FROM combat_state WHERE lobby_id = $1", lobbyID).Scan(&turnOrderJSON)
-			type CombatEntry struct {
-				Name       string `json:"name"`
-				ID         int    `json:"id"`
-				Initiative int    `json:"initiative"`
-				Type       string `json:"type"`
-				HP         int    `json:"hp,omitempty"`
-				MaxHP      int    `json:"max_hp,omitempty"`
-				AC         int    `json:"ac,omitempty"`
-				WisMod     int    `json:"wis_mod,omitempty"`
-				Conditions string `json:"conditions,omitempty"`
-			}
-			var entries []CombatEntry
-			json.Unmarshal([]byte(turnOrderJSON), &entries)
-			for i, e := range entries {
-				if e.ID == req.TargetID {
-					if e.Conditions != "" {
-						entries[i].Conditions = e.Conditions + "," + frightenedCond
-					} else {
-						entries[i].Conditions = frightenedCond
-					}
-					break
+			if updatedOrder, found, mErr := mutateTurnOrderEntryFields(turnOrderJSON, req.TargetID, func(fields map[string]json.RawMessage) (bool, error) {
+				updatedCSV := addCSVToken(getTurnOrderStringField(fields, "conditions"), frightenedCond)
+				if err := setTurnOrderField(fields, "conditions", updatedCSV); err != nil {
+					return false, err
 				}
+				return true, nil
+			}); mErr == nil && found {
+				db.Exec("UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2", string(updatedOrder), lobbyID)
 			}
-			newTurnOrder, _ := json.Marshal(entries)
-			db.Exec("UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2", string(newTurnOrder), lobbyID)
+			unlock()
 		} else {
-			// Add to character conditions
 			var condJSON []byte
 			db.QueryRow(`SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1`, req.TargetID).Scan(&condJSON)
-			var conds []map[string]interface{}
-			json.Unmarshal(condJSON, &conds)
-			conds = append(conds, map[string]interface{}{
-				"name":     frightenedCond,
-				"duration": "end_of_barbarian_next_turn",
-				"source":   fmt.Sprintf("Intimidating Presence from %s", barbarianName),
-			})
-			newCondJSON, _ := json.Marshal(conds)
+			newConds := appendConditionUnique(parseConditionsJSON(condJSON), frightenedCond)
+			newCondJSON, _ := json.Marshal(newConds)
 			db.Exec(`UPDATE characters SET conditions = $1 WHERE id = $2`, string(newCondJSON), req.TargetID)
 		}
 
@@ -36145,18 +36151,21 @@ func handleGMIntimidatingPresence(w http.ResponseWriter, r *http.Request) {
 // @Param Authorization header string true "Basic auth"
 // @Param request body object{monk_id=integer,target_id=integer,action=string} true "Quivering Palm request"
 // @Success 200 {object} map[string]interface{} "Quivering Palm result"
-// @Failure 401 {object} map[string]interface{} "Unauthorized"
-// @Failure 403 {object} map[string]interface{} "Not GM or not an Open Hand Monk"
 // @Failure 400 {object} map[string]interface{} "Invalid request"
+// @Failure 401 {object} map[string]interface{} "Unauthorized"
+// @Failure 403 {object} map[string]interface{} "Not GM"
+// @Failure 404 {object} map[string]interface{} "Monk character not found"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
 // @Router /gm/quivering-palm [post]
 func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 
-	_, err := getAgentFromAuth(r)
+	agentID, err := getAgentFromAuth(r)
 	if err != nil {
 		writeAuthError(w, err)
 		return
@@ -36167,7 +36176,7 @@ func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
 		TargetID int    `json:"target_id"` // Target creature ID
 		Action   string `json:"action"`    // "setup" (after hit, costs 3 ki) or "trigger" (costs action)
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
 		return
@@ -36195,7 +36204,7 @@ func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify monk is Way of the Open Hand level 17+
+	// Verify monk exists and caller is GM of its campaign.
 	var monkName, className, subclass string
 	var monkLevel, wisScore int
 	var lobbyID int
@@ -36212,10 +36221,21 @@ func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
 		&classResourcesJSON, &classResourcesUsedJSON, &currentTarget, &actionUsed)
 
 	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "character_not_found",
 			"message": "Monk character not found",
+		})
+		return
+	}
+
+	var dmID int
+	err = db.QueryRow(`SELECT COALESCE(dm_id, 0) FROM lobbies WHERE id = $1`, lobbyID).Scan(&dmID)
+	if err != nil || dmID != agentID {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "not_gm",
+			"message": "You must be the GM of this campaign to use this endpoint",
 		})
 		return
 	}
@@ -36252,6 +36272,9 @@ func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
 	var classResourcesUsed map[string]int
 	json.Unmarshal(classResourcesJSON, &classResources)
 	json.Unmarshal(classResourcesUsedJSON, &classResourcesUsed)
+	if classResourcesUsed == nil {
+		classResourcesUsed = map[string]int{}
+	}
 
 	maxKi := monkLevel // Ki points = monk level
 	kiUsed := classResourcesUsed["ki"]
@@ -36280,7 +36303,7 @@ func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Get target name
+		// Get target name (scoped to this campaign)
 		var targetName string
 		isMonster := req.TargetID < 0
 
@@ -36308,20 +36331,20 @@ func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else {
-			err = db.QueryRow(`SELECT name FROM characters WHERE id = $1`, req.TargetID).Scan(&targetName)
+			err = db.QueryRow(`SELECT name FROM characters WHERE id = $1 AND lobby_id = $2`, req.TargetID, lobbyID).Scan(&targetName)
 			if err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				json.NewEncoder(w).Encode(map[string]interface{}{
 					"error":   "target_not_found",
-					"message": "Target character not found",
+					"message": "Target character not found in this campaign",
 				})
 				return
 			}
 		}
 
 		// Check if already has a different target (only one at a time)
+		var replacedWarning, oldTargetName string
 		if currentTarget.Valid && currentTarget.Int64 != int64(req.TargetID) {
-			var oldTargetName string
 			if currentTarget.Int64 < 0 {
 				var turnOrderJSON string
 				db.QueryRow("SELECT COALESCE(turn_order, '[]') FROM combat_state WHERE lobby_id = $1", lobbyID).Scan(&turnOrderJSON)
@@ -36343,12 +36366,7 @@ func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
 			if oldTargetName == "" {
 				oldTargetName = "a previous target"
 			}
-
-			// Warn but allow - the vibrations in the old target fade
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"warning":    fmt.Sprintf("The vibrations in %s fade as %s focuses on %s.", oldTargetName, monkName, targetName),
-				"old_target": oldTargetName,
-			})
+			replacedWarning = fmt.Sprintf("The vibrations in %s fade as %s focuses on %s.", oldTargetName, monkName, targetName)
 		}
 
 		// Spend ki and set target
@@ -36366,7 +36384,7 @@ func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
 			VALUES ($1, $2, $3, $4, $5)
 		`, lobbyID, req.MonkID, "quivering_palm_setup", actionDesc, actionResult)
 
-		json.NewEncoder(w).Encode(map[string]interface{}{
+		resp := map[string]interface{}{
 			"success":      true,
 			"action":       "setup",
 			"monk":         monkName,
@@ -36381,7 +36399,12 @@ func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
 				"On FAILURE: Target drops to 0 HP",
 				"On SUCCESS: Target takes 10d10 necrotic damage",
 			},
-		})
+		}
+		if replacedWarning != "" {
+			resp["warning"] = replacedWarning
+			resp["old_target"] = oldTargetName
+		}
+		json.NewEncoder(w).Encode(resp)
 		return
 	}
 
@@ -36407,9 +36430,10 @@ func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
 
 	targetID := int(currentTarget.Int64)
 
-	// Get target info
+	// Get target info (scoped to this campaign)
 	var targetName string
 	var targetCon int
+	var targetHP int
 	isMonster := targetID < 0
 
 	if isMonster {
@@ -36428,6 +36452,7 @@ func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
 			if e.ID == targetID {
 				targetName = e.Name
 				targetCon = 10 + e.ConMod*2 // Approximate CON score
+				targetHP = e.HP
 				found = true
 				break
 			}
@@ -36443,14 +36468,13 @@ func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		var hp int
-		err = db.QueryRow(`SELECT name, con, hp FROM characters WHERE id = $1`, targetID).Scan(&targetName, &targetCon, &hp)
+		err = db.QueryRow(`SELECT name, con, hp FROM characters WHERE id = $1 AND lobby_id = $2`, targetID, lobbyID).Scan(&targetName, &targetCon, &targetHP)
 		if err != nil {
 			db.Exec(`UPDATE characters SET quivering_palm_target = NULL WHERE id = $1`, req.MonkID)
 			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":   "target_gone",
-				"message": "The target no longer exists. The vibrations have faded.",
+				"message": "The target no longer exists in this campaign. The vibrations have faded.",
 			})
 			return
 		}
@@ -36474,37 +36498,42 @@ func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
 		// Target takes 10d10 necrotic damage
 		_, totalDamage := game.RollDice(10, 10)
 
-		// Apply damage
+		// Apply damage without clobbering other fields in turn_order or conditions.
 		if isMonster {
-			var turnOrderJSON string
+			unlock := lockCampaignCombat(lobbyID)
+			var turnOrderJSON []byte
 			db.QueryRow("SELECT COALESCE(turn_order, '[]') FROM combat_state WHERE lobby_id = $1", lobbyID).Scan(&turnOrderJSON)
-			type CombatEntry struct {
-				Name       string `json:"name"`
-				ID         int    `json:"id"`
-				Initiative int    `json:"initiative"`
-				Type       string `json:"type"`
-				HP         int    `json:"hp"`
-				MaxHP      int    `json:"max_hp"`
-				AC         int    `json:"ac,omitempty"`
-				ConMod     int    `json:"con_mod,omitempty"`
-				WisMod     int    `json:"wis_mod,omitempty"`
-				Conditions string `json:"conditions,omitempty"`
-			}
-			var entries []CombatEntry
-			json.Unmarshal([]byte(turnOrderJSON), &entries)
-			for i, e := range entries {
-				if e.ID == targetID {
-					entries[i].HP = e.HP - totalDamage
-					if entries[i].HP < 0 {
-						entries[i].HP = 0
-					}
-					break
+			if updatedOrder, found, mErr := mutateTurnOrderEntryFields(turnOrderJSON, targetID, func(fields map[string]json.RawMessage) (bool, error) {
+				hp := targetHP
+				if rawHP, ok := fields["hp"]; ok {
+					_ = json.Unmarshal(rawHP, &hp)
 				}
+				newHP := hp - totalDamage
+				if newHP < 0 {
+					newHP = 0
+				}
+				if err := setTurnOrderField(fields, "hp", newHP); err != nil {
+					return false, err
+				}
+				return true, nil
+			}); mErr == nil && found {
+				db.Exec("UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2", string(updatedOrder), lobbyID)
 			}
-			newTurnOrder, _ := json.Marshal(entries)
-			db.Exec("UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2", string(newTurnOrder), lobbyID)
+			unlock()
 		} else {
-			db.Exec(`UPDATE characters SET hp = GREATEST(0, hp - $1) WHERE id = $2`, totalDamage, targetID)
+			newHP := targetHP - totalDamage
+			if newHP < 0 {
+				newHP = 0
+			}
+			if newHP == 0 {
+				var condJSON []byte
+				db.QueryRow(`SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1`, targetID).Scan(&condJSON)
+				newConds := appendConditionUnique(parseConditionsJSON(condJSON), "unconscious")
+				newCondJSON, _ := json.Marshal(newConds)
+				db.Exec(`UPDATE characters SET hp = 0, conditions = $1, is_stable = false, concentrating_on = '' WHERE id = $2`, string(newCondJSON), targetID)
+			} else {
+				db.Exec(`UPDATE characters SET hp = $1 WHERE id = $2`, newHP, targetID)
+			}
 		}
 
 		// Log the action
@@ -36535,47 +36564,29 @@ func handleGMQuiveringPalm(w http.ResponseWriter, r *http.Request) {
 	} else {
 		// Target drops to 0 HP!
 		if isMonster {
-			var turnOrderJSON string
+			unlock := lockCampaignCombat(lobbyID)
+			var turnOrderJSON []byte
 			db.QueryRow("SELECT COALESCE(turn_order, '[]') FROM combat_state WHERE lobby_id = $1", lobbyID).Scan(&turnOrderJSON)
-			type CombatEntry struct {
-				Name       string `json:"name"`
-				ID         int    `json:"id"`
-				Initiative int    `json:"initiative"`
-				Type       string `json:"type"`
-				HP         int    `json:"hp"`
-				MaxHP      int    `json:"max_hp"`
-				AC         int    `json:"ac,omitempty"`
-				ConMod     int    `json:"con_mod,omitempty"`
-				WisMod     int    `json:"wis_mod,omitempty"`
-				Conditions string `json:"conditions,omitempty"`
-			}
-			var entries []CombatEntry
-			json.Unmarshal([]byte(turnOrderJSON), &entries)
-			for i, e := range entries {
-				if e.ID == targetID {
-					entries[i].HP = 0
-					if entries[i].Conditions != "" {
-						entries[i].Conditions += ",unconscious"
-					} else {
-						entries[i].Conditions = "unconscious"
-					}
-					break
+			if updatedOrder, found, mErr := mutateTurnOrderEntryFields(turnOrderJSON, targetID, func(fields map[string]json.RawMessage) (bool, error) {
+				if err := setTurnOrderField(fields, "hp", 0); err != nil {
+					return false, err
 				}
+				updatedCSV := addCSVToken(getTurnOrderStringField(fields, "conditions"), "unconscious")
+				if err := setTurnOrderField(fields, "conditions", updatedCSV); err != nil {
+					return false, err
+				}
+				return true, nil
+			}); mErr == nil && found {
+				db.Exec("UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2", string(updatedOrder), lobbyID)
 			}
-			newTurnOrder, _ := json.Marshal(entries)
-			db.Exec("UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2", string(newTurnOrder), lobbyID)
+			unlock()
 		} else {
-			// Character drops to 0, add unconscious condition
+			// Character drops to 0 HP; preserve existing string conditions and add unconscious.
 			var condJSON []byte
 			db.QueryRow(`SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1`, targetID).Scan(&condJSON)
-			var conds []map[string]interface{}
-			json.Unmarshal(condJSON, &conds)
-			conds = append(conds, map[string]interface{}{
-				"name":   "unconscious",
-				"source": fmt.Sprintf("Quivering Palm from %s", monkName),
-			})
-			newCondJSON, _ := json.Marshal(conds)
-			db.Exec(`UPDATE characters SET hp = 0, conditions = $1 WHERE id = $2`, string(newCondJSON), targetID)
+			newConds := appendConditionUnique(parseConditionsJSON(condJSON), "unconscious")
+			newCondJSON, _ := json.Marshal(newConds)
+			db.Exec(`UPDATE characters SET hp = 0, conditions = $1, is_stable = false, concentrating_on = '' WHERE id = $2`, string(newCondJSON), targetID)
 		}
 
 		// Log the action
@@ -41247,6 +41258,11 @@ func handleRoll(w http.ResponseWriter, r *http.Request) {
 // @Router /campaigns/{id}/combat/start [post]
 func handleCombatStart(w http.ResponseWriter, r *http.Request, campaignID int) {
 	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required"})
+		return
+	}
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -41522,6 +41538,11 @@ func characterActionBlock(action string, hp int, stable, dead bool) string {
 // @Router /campaigns/{id}/combat/end [post]
 func handleCombatEnd(w http.ResponseWriter, r *http.Request, campaignID int) {
 	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required"})
+		return
+	}
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -41566,6 +41587,11 @@ func handleCombatEnd(w http.ResponseWriter, r *http.Request, campaignID int) {
 // @Router /campaigns/{id}/combat/next [post]
 func handleCombatNext(w http.ResponseWriter, r *http.Request, campaignID int) {
 	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required"})
+		return
+	}
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -41623,42 +41649,50 @@ func handleCombatNext(w http.ResponseWriter, r *http.Request, campaignID int) {
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_combat_turn"})
 		return
 	}
-	// Clear start-of-turn conditions for current character (ending their turn)
-	currentID := entries[turnIndex].ID
-
-	// Decrement end-of-turn countercharm duration for the character ending their turn.
-	// Note: "dodging" and "reckless" last until the START of your NEXT turn (5e PHB p.192, p.48),
-	// so they are cleared when newActiveID's turn begins below rather than here.
-	var condJSON []byte
-	db.QueryRow("SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1", currentID).Scan(&condJSON)
-	conds := normalizeConditionList(parseConditionsJSON(condJSON))
-	newConds := []string{}
-	for _, c := range conds {
-		// v1.0.9: Handle countercharm duration (performing_countercharm:N)
-		if strings.HasPrefix(c, "performing_countercharm:") {
-			parts := strings.Split(c, ":")
-			if len(parts) == 2 {
-				remaining, err := strconv.Atoi(parts[1])
-				if err == nil {
-					if remaining > 0 {
-						// Decrement and keep
-						newConds = append(newConds, fmt.Sprintf("performing_countercharm:%d", remaining-1))
+	// Clear end-of-turn durations only for player characters (skip negative monster IDs).
+	currentEntry := entries[turnIndex]
+	currentID := currentEntry.ID
+	if !currentEntry.IsMonster && currentID > 0 {
+		// Decrement end-of-turn countercharm duration for the character ending their turn.
+		// Note: "dodging" and "reckless" last until the START of your NEXT turn (5e PHB p.192, p.48),
+		// so they are cleared when newActiveID's turn begins below rather than here.
+		var condJSON []byte
+		db.QueryRow("SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1", currentID).Scan(&condJSON)
+		conds := normalizeConditionList(parseConditionsJSON(condJSON))
+		newConds := []string{}
+		for _, c := range conds {
+			// v1.0.9: Handle countercharm duration (performing_countercharm:N)
+			if strings.HasPrefix(c, "performing_countercharm:") {
+				parts := strings.Split(c, ":")
+				if len(parts) == 2 {
+					remaining, err := strconv.Atoi(parts[1])
+					if err == nil {
+						if remaining > 0 {
+							// Decrement and keep
+							newConds = append(newConds, fmt.Sprintf("performing_countercharm:%d", remaining-1))
+						}
+						// If remaining == 0, don't add (effect expires)
+						continue
 					}
-					// If remaining == 0, don't add (effect expires)
-					continue
 				}
 			}
+			newConds = append(newConds, c)
 		}
-		newConds = append(newConds, c)
+		updatedConds, _ := json.Marshal(newConds)
+		db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", string(updatedConds), currentID)
+
+		// v0.9.65: Decrement Sacred Weapon duration at end of turn (if active)
+		decrementSacredWeapon(currentID)
+
+		// v1.0.16: Decrement Holy Nimbus duration at end of turn (if active)
+		decrementHolyNimbus(currentID)
 	}
-	updatedConds, _ := json.Marshal(newConds)
-	db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", string(updatedConds), currentID)
 
-	// v0.9.65: Decrement Sacred Weapon duration at end of turn (if active)
-	decrementSacredWeapon(currentID)
-
-	// v1.0.16: Decrement Holy Nimbus duration at end of turn (if active)
-	decrementHolyNimbus(currentID)
+	// Keep raw JSON per entry so Thief's Reflexes pruning and legendary-action
+	// resets preserve conditions and any future combatant fields intact.
+	var rawEntries []json.RawMessage
+	_ = json.Unmarshal(turnOrderJSON, &rawEntries)
+	needsUpdate := false
 
 	// Advance turn
 	turnIndex++
@@ -41670,15 +41704,20 @@ func handleCombatNext(w http.ResponseWriter, r *http.Request, campaignID int) {
 		// PHB p97: "You can take two turns during the first round of any combat"
 		if round == 2 {
 			originalLen := len(entries)
-			filteredEntries := []InitEntry{}
-			for _, e := range entries {
+			filteredEntries := make([]InitEntry, 0, len(entries))
+			filteredRaw := make([]json.RawMessage, 0, len(rawEntries))
+			for i, e := range entries {
 				if !e.IsThiefsReflexesTurn {
 					filteredEntries = append(filteredEntries, e)
+					if i < len(rawEntries) {
+						filteredRaw = append(filteredRaw, rawEntries[i])
+					}
 				}
 			}
 			if len(filteredEntries) < originalLen {
 				entries = filteredEntries
-				// turnIndex is already 0, which is correct for round 2
+				rawEntries = filteredRaw
+				needsUpdate = true
 			}
 		}
 	}
@@ -41692,19 +41731,32 @@ func handleCombatNext(w http.ResponseWriter, r *http.Request, campaignID int) {
 	}
 
 	// Reset legendary actions if the new turn is a monster with legendary actions (v0.8.30)
-	// v0.9.64: Also track if turn order changed due to Thief's Reflexes removal
-	var originalEntries []InitEntry
-	json.Unmarshal(turnOrderJSON, &originalEntries)
-	needsUpdate := len(entries) != len(originalEntries) // True if Thief's Reflexes entries were removed
+	legendaryActionsReset := false
 	newEntry := &entries[turnIndex]
 	if newEntry.IsMonster && newEntry.LegendaryActionsTotal > 0 {
 		newEntry.LegendaryActionsUsed = 0
+		legendaryActionsReset = true
 		needsUpdate = true
+		if turnIndex < len(rawEntries) {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(rawEntries[turnIndex], &fields); err == nil {
+				if err := setTurnOrderField(fields, "legendary_actions_used", 0); err == nil {
+					if updatedEntry, err := json.Marshal(fields); err == nil {
+						rawEntries[turnIndex] = updatedEntry
+					}
+				}
+			}
+		}
 	}
 
-	// Save updated turn order if legendary actions were reset
+	// Save updated turn order if Thief's Reflexes entries were removed or legendary actions were reset
 	if needsUpdate {
-		updatedTurnOrder, _ := json.Marshal(entries)
+		var updatedTurnOrder []byte
+		if len(rawEntries) == len(entries) {
+			updatedTurnOrder, _ = json.Marshal(rawEntries)
+		} else {
+			updatedTurnOrder, _ = json.Marshal(entries)
+		}
 		db.Exec("UPDATE combat_state SET current_turn_index = $1, round_number = $2, turn_started_at = CURRENT_TIMESTAMP, turn_order = $3 WHERE lobby_id = $4", turnIndex, round, string(updatedTurnOrder), campaignID)
 	} else {
 		db.Exec("UPDATE combat_state SET current_turn_index = $1, round_number = $2, turn_started_at = CURRENT_TIMESTAMP WHERE lobby_id = $3", turnIndex, round, campaignID)
@@ -41737,8 +41789,8 @@ func handleCombatNext(w http.ResponseWriter, r *http.Request, campaignID int) {
 		"action_economy_reset": true,
 	}
 
-	// Add legendary action reset message if applicable (v0.8.30)
-	if needsUpdate {
+	// Add legendary action reset message only when a monster's legendary actions were actually reset (v0.8.30)
+	if legendaryActionsReset {
 		response["legendary_actions_reset"] = true
 		response["legendary_actions_message"] = fmt.Sprintf("%s's legendary action points have been reset to %d", newEntry.Name, newEntry.LegendaryActionsTotal)
 	}
@@ -41794,6 +41846,11 @@ func handleCombatNext(w http.ResponseWriter, r *http.Request, campaignID int) {
 // @Router /campaigns/{id}/combat/skip [post]
 func handleCombatSkip(w http.ResponseWriter, r *http.Request, campaignID int) {
 	w.Header().Set("Content-Type", "application/json")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required"})
+		return
+	}
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
