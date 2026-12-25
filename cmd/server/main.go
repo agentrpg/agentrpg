@@ -24528,6 +24528,7 @@ func handleCharacterDowntime(w http.ResponseWriter, r *http.Request) {
 	case "recuperate":
 		// PHB: Recuperating - spend 3 days to end one disease/poison or gain advantage on saves
 		if req.Days < 3 {
+			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":   "insufficient_days",
 				"message": "Recuperating requires at least 3 days of downtime",
@@ -24535,27 +24536,41 @@ func handleCharacterDowntime(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Get current conditions
+		// Get current conditions (JSONB in Postgres, TEXT in SQLite)
 		var conditionsStr string
-		db.QueryRow(`SELECT COALESCE(conditions, '') FROM characters WHERE id = $1`, req.CharacterID).Scan(&conditionsStr)
+		if err := db.QueryRow(`SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1`, req.CharacterID).Scan(&conditionsStr); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+			return
+		}
 
-		// Remove one disease or poisoned condition
+		// Remove one disease or poisoned condition while preserving canonical JSONB array
 		condRemoved := ""
-		if conditionsStr != "" {
-			conditions := strings.Split(conditionsStr, ",")
-			newConditions := []string{}
+		conditions := normalizeConditionList(parseConditionsString(conditionsStr))
+		if len(conditions) > 0 {
+			newConditions := make([]string, 0, len(conditions))
 			removed := false
 			for _, c := range conditions {
-				c = strings.TrimSpace(c)
-				if !removed && (strings.HasPrefix(c, "disease:") || c == "poisoned") {
+				if !removed && isPoisonOrDiseaseCondition(c) {
 					condRemoved = c
 					removed = true
-				} else if c != "" {
+				} else {
 					newConditions = append(newConditions, c)
 				}
 			}
-			newConditionsStr := strings.Join(newConditions, ",")
-			db.Exec(`UPDATE characters SET conditions = $1 WHERE id = $2`, newConditionsStr, req.CharacterID)
+			if removed {
+				encodedConds, err := encodeConditionsJSON(newConditions)
+				if err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					json.NewEncoder(w).Encode(map[string]interface{}{"error": "encoding_error"})
+					return
+				}
+				if _, err := db.Exec(`UPDATE characters SET conditions = $1 WHERE id = $2`, encodedConds, req.CharacterID); err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+					return
+				}
+			}
 		}
 
 		daysUsed := 3
@@ -30895,13 +30910,15 @@ func handleGMFallingDamage(w http.ResponseWriter, r *http.Request) {
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 403 {object} map[string]interface{} "Not GM"
 // @Failure 400 {object} map[string]interface{} "Invalid request"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
 // @Router /gm/suffocation [post]
 func handleGMSuffocation(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
 	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -30963,7 +30980,7 @@ func handleGMSuffocation(w http.ResponseWriter, r *http.Request) {
 	var charName, conditions string
 	var currentHP, maxHP, con int
 	err = db.QueryRow(`
-		SELECT name, hp, max_hp, con, COALESCE(conditions, '') 
+		SELECT name, hp, max_hp, con, COALESCE(conditions, '[]')
 		FROM characters WHERE id = $1
 	`, req.CharacterID).Scan(&charName, &currentHP, &maxHP, &con, &conditions)
 	if err != nil {
@@ -30974,15 +30991,15 @@ func handleGMSuffocation(w http.ResponseWriter, r *http.Request) {
 
 	conMod := game.Modifier(con)
 
-	// Check for existing suffocating condition
-	condList := strings.Split(conditions, ",")
+	// Check for existing suffocating condition in canonical JSONB / legacy condition storage
+	condList := normalizeConditionList(parseConditionsString(conditions))
 	suffocatingIdx := -1
 	roundsRemaining := 0
 	for i, c := range condList {
-		c = strings.TrimSpace(c)
-		if strings.HasPrefix(c, "suffocating:") {
+		lower := strings.ToLower(strings.TrimSpace(c))
+		if strings.HasPrefix(lower, "suffocating:") {
 			suffocatingIdx = i
-			fmt.Sscanf(c, "suffocating:%d", &roundsRemaining)
+			fmt.Sscanf(lower, "suffocating:%d", &roundsRemaining)
 			break
 		}
 	}
@@ -31002,20 +31019,18 @@ func handleGMSuffocation(w http.ResponseWriter, r *http.Request) {
 			roundsRemaining = 1
 		}
 
-		// Add suffocating condition
-		if suffocatingIdx >= 0 {
-			// Already suffocating, update rounds
-			condList[suffocatingIdx] = fmt.Sprintf("suffocating:%d", roundsRemaining)
-		} else {
-			if conditions == "" {
-				condList = []string{fmt.Sprintf("suffocating:%d", roundsRemaining)}
-			} else {
-				condList = append(condList, fmt.Sprintf("suffocating:%d", roundsRemaining))
-			}
+		updatedList := upsertConditionWithPrefix(condList, "suffocating:", fmt.Sprintf("suffocating:%d", roundsRemaining))
+		newConditionsJSON, err := encodeConditionsJSON(updatedList)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "encoding_error"})
+			return
 		}
-
-		newConditionsJSON, _ := json.Marshal(condList)
-		db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", newConditionsJSON, req.CharacterID)
+		if _, err := db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", newConditionsJSON, req.CharacterID); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+			return
+		}
 
 		// Log the action
 		db.Exec(`
@@ -31052,38 +31067,26 @@ func handleGMSuffocation(w http.ResponseWriter, r *http.Request) {
 		if roundsRemaining <= 0 {
 			// Character drops to 0 HP!
 			newHP := 0
-			db.Exec("UPDATE characters SET hp = $1 WHERE id = $2", newHP, req.CharacterID)
 
-			// Remove suffocating condition but add unconscious
-			newConditions := []string{}
-			for i, c := range condList {
-				if i != suffocatingIdx {
-					c = strings.TrimSpace(c)
-					if c != "" {
-						newConditions = append(newConditions, c)
-					}
-				}
-			}
-			// Check if unconscious is already in the list
-			hasUnconscious := false
-			hasProne := false
-			for _, c := range newConditions {
-				if strings.ToLower(c) == "unconscious" {
-					hasUnconscious = true
-				}
-				if strings.ToLower(c) == "prone" {
-					hasProne = true
-				}
-			}
-			if !hasUnconscious {
-				newConditions = append(newConditions, "unconscious")
-			}
+			// Remove suffocating condition and add unconscious + prone
+			newConditions := removeConditionsMatching(condList, func(c string) bool {
+				return strings.HasPrefix(strings.ToLower(c), "suffocating:")
+			})
+			newConditions = appendConditionUnique(newConditions, "unconscious")
 			// v0.8.96: Auto-prone when becoming unconscious
-			if !hasProne {
-				newConditions = append(newConditions, "prone")
+			newConditions = appendConditionUnique(newConditions, "prone")
+			updatedConditions, err := encodeConditionsJSON(newConditions)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "encoding_error"})
+				return
 			}
-			updatedConditions, _ := json.Marshal(newConditions)
-			db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", updatedConditions, req.CharacterID)
+			if _, err := db.Exec("UPDATE characters SET hp = $1, conditions = $2, is_stable = false, concentrating_on = '' WHERE id = $3",
+				newHP, updatedConditions, req.CharacterID); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+				return
+			}
 
 			// Log the action
 			db.Exec(`
@@ -31106,9 +31109,18 @@ func handleGMSuffocation(w http.ResponseWriter, r *http.Request) {
 			})
 		} else {
 			// Still hanging on
-			condList[suffocatingIdx] = fmt.Sprintf("suffocating:%d", roundsRemaining)
-			condListJSON, _ := json.Marshal(condList)
-			db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", condListJSON, req.CharacterID)
+			updatedList := upsertConditionWithPrefix(condList, "suffocating:", fmt.Sprintf("suffocating:%d", roundsRemaining))
+			condListJSON, err := encodeConditionsJSON(updatedList)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "encoding_error"})
+				return
+			}
+			if _, err := db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", condListJSON, req.CharacterID); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+				return
+			}
 
 			// Log the action
 			db.Exec(`
@@ -31149,16 +31161,20 @@ func handleGMSuffocation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		newConditions := []string{}
-		for i, c := range condList {
-			if i != suffocatingIdx {
-				c = strings.TrimSpace(c)
-				if c != "" {
-					newConditions = append(newConditions, c)
-				}
-			}
+		newConditions := removeConditionsMatching(condList, func(c string) bool {
+			return strings.HasPrefix(strings.ToLower(c), "suffocating:")
+		})
+		encodedConds, err := encodeConditionsJSON(newConditions)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "encoding_error"})
+			return
 		}
-		db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", strings.Join(newConditions, ", "), req.CharacterID)
+		if _, err := db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", encodedConds, req.CharacterID); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+			return
+		}
 
 		// Log the action
 		db.Exec(`
@@ -38676,18 +38692,21 @@ func canSneakAttack(charID int, weaponKey string, hasAdvantage bool, hasDisadvan
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 403 {object} map[string]interface{} "Not GM"
 // @Failure 400 {object} map[string]interface{} "Invalid request"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
 // @Router /gm/apply-poison [post]
 func handleGMApplyPoison(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
-		return
-	}
 	w.Header().Set("Content-Type", "application/json")
 
 	// List available poisons if GET with ?list=true
 	if r.Method == "GET" && r.URL.Query().Get("list") == "true" {
-		poisonList := []map[string]interface{}{}
-		for key, p := range builtinPoisons {
+		keys := make([]string, 0, len(builtinPoisons))
+		for key := range builtinPoisons {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		poisonList := make([]map[string]interface{}, 0, len(keys))
+		for _, key := range keys {
+			p := builtinPoisons[key]
 			poisonList = append(poisonList, map[string]interface{}{
 				"key":         key,
 				"name":        p.Name,
@@ -38702,6 +38721,12 @@ func handleGMApplyPoison(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"poisons": poisonList,
 		})
+		return
+	}
+
+	if r.Method != "POST" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required (or GET with ?list=true)"})
 		return
 	}
 
@@ -38829,7 +38854,7 @@ func handleGMApplyPoison(w http.ResponseWriter, r *http.Request) {
 	var conditionsStr string
 	var subclass sql.NullString
 	err = db.QueryRow(`
-		SELECT name, class, level, COALESCE(subclass, ''), con, hp, max_hp, COALESCE(conditions, '') 
+		SELECT name, class, level, COALESCE(subclass, ''), con, hp, max_hp, COALESCE(conditions, '[]')
 		FROM characters WHERE id = $1
 	`, req.CharacterID).Scan(&charName, &class, &level, &subclass, &con, &currentHP, &maxHP, &conditionsStr)
 	if err != nil {
@@ -38856,25 +38881,22 @@ func handleGMApplyPoison(w http.ResponseWriter, r *http.Request) {
 
 	// Check if character is immune to poison (could be race, condition, or item)
 	// Petrified creatures are immune to poison and disease (PHB)
-	condList := strings.Split(conditionsStr, ",")
-	for _, c := range condList {
-		c = strings.TrimSpace(strings.ToLower(c))
-		if c == "immunity:poison" || c == "immune:poison" || c == "petrified" {
-			immunitySource := "poison immunity"
-			if c == "petrified" {
-				immunitySource = "being petrified (immune to poison and disease)"
-			}
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"success":         true,
-				"immune":          true,
-				"immunity_source": immunitySource,
-				"character":       charName,
-				"character_id":    req.CharacterID,
-				"poison":          poison.Name,
-				"message":         fmt.Sprintf("🛡️ %s is immune to poison! The %s has no effect.", charName, poison.Name),
-			})
-			return
+	condList := normalizeConditionList(parseConditionsString(conditionsStr))
+	if matched, immune := hasConditionInList(condList, "immunity:poison", "immune:poison", "petrified"); immune {
+		immunitySource := "poison immunity"
+		if matched == "petrified" {
+			immunitySource = "being petrified (immune to poison and disease)"
 		}
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":         true,
+			"immune":          true,
+			"immunity_source": immunitySource,
+			"character":       charName,
+			"character_id":    req.CharacterID,
+			"poison":          poison.Name,
+			"message":         fmt.Sprintf("🛡️ %s is immune to poison! The %s has no effect.", charName, poison.Name),
+		})
+		return
 	}
 
 	// Roll the CON save
@@ -38883,16 +38905,7 @@ func handleGMApplyPoison(w http.ResponseWriter, r *http.Request) {
 
 	// Check for advantage/disadvantage on saves (some conditions affect this)
 	saveAdvantage := false
-	saveDisadvantage := false
-	for _, c := range condList {
-		c = strings.TrimSpace(strings.ToLower(c))
-		if strings.HasPrefix(c, "exhaustion:") {
-			level, _ := strconv.Atoi(strings.TrimPrefix(c, "exhaustion:"))
-			if level >= 3 {
-				saveDisadvantage = true
-			}
-		}
-	}
+	saveDisadvantage := exhaustionLevelFromConditions(condList) >= 3
 
 	// Re-roll if advantage/disadvantage
 	if saveAdvantage && !saveDisadvantage {
@@ -38910,6 +38923,9 @@ func handleGMApplyPoison(w http.ResponseWriter, r *http.Request) {
 	}
 
 	saved := saveTotal >= poison.DC
+
+	// Purple Worm Poison and Wyvern Poison deal half damage on a successful save
+	halfOnSuccess := req.HalfOnSuccess || poison.Name == "Purple Worm Poison" || poison.Name == "Wyvern Poison"
 
 	// Calculate damage if any
 	damageTaken := 0
@@ -38932,7 +38948,12 @@ func handleGMApplyPoison(w http.ResponseWriter, r *http.Request) {
 	// Apply effects based on save result
 	resultDetails := map[string]interface{}{}
 	newHP := currentHP
+	hpChanged := false
+	droppedToZero := false
 	conditionApplied := ""
+	updatedConditions := append([]string{}, condList...)
+	conditionsChanged := false
+	appliedCanonical := []string{}
 
 	if !saved {
 		// Failed save - full damage and condition
@@ -38941,48 +38962,53 @@ func handleGMApplyPoison(w http.ResponseWriter, r *http.Request) {
 			if newHP < 0 {
 				newHP = 0
 			}
-			db.Exec("UPDATE characters SET hp = $1 WHERE id = $2", newHP, req.CharacterID)
+			hpChanged = true
+			if currentHP > 0 && newHP == 0 {
+				droppedToZero = true
+			}
 			resultDetails["damage_taken"] = damageTaken
 			resultDetails["damage_rolls"] = damageRolls
 			resultDetails["previous_hp"] = currentHP
 			resultDetails["current_hp"] = newHP
 		}
 
-		// Apply condition if specified
+		// Apply canonical condition(s) if specified
 		if poison.Condition != "" {
 			conditionApplied = poison.Condition
 			if poison.Duration != "" {
 				conditionApplied = fmt.Sprintf("%s (%s)", poison.Condition, poison.Duration)
 			}
 
+			tokens := splitCanonicalConditionTokens(poison.Condition)
 			// Check for drow poison special: fail by 5+ = also unconscious
 			if poison.Name == "Drow Poison" && (poison.DC-saveTotal) >= 5 {
 				conditionApplied = "poisoned, unconscious (1 hour)"
+				tokens = appendConditionUnique(tokens, "poisoned")
+				tokens = appendConditionUnique(tokens, "unconscious")
 			}
 
-			// Add to conditions
-			newConditions := []string{}
-			for _, c := range condList {
-				c = strings.TrimSpace(c)
-				if c != "" {
-					newConditions = append(newConditions, c)
-				}
+			for _, tok := range tokens {
+				updatedConditions = appendConditionUnique(updatedConditions, tok)
+				appliedCanonical = appendConditionUnique(appliedCanonical, tok)
 			}
-			newConditions = append(newConditions, conditionApplied)
-			db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", strings.Join(newConditions, ", "), req.CharacterID)
+			conditionsChanged = true
 			resultDetails["condition_applied"] = conditionApplied
+			resultDetails["conditions_applied"] = appliedCanonical
 		}
 	} else {
 		// Successful save
-		if req.HalfOnSuccess && damageTaken > 0 {
-			// Half damage on save (like purple worm poison)
+		if halfOnSuccess && damageTaken > 0 {
+			// Half damage on save (like purple worm poison / wyvern poison)
 			halfDamage := damageTaken / 2
 			if halfDamage > 0 {
 				newHP = currentHP - halfDamage
 				if newHP < 0 {
 					newHP = 0
 				}
-				db.Exec("UPDATE characters SET hp = $1 WHERE id = $2", newHP, req.CharacterID)
+				hpChanged = true
+				if currentHP > 0 && newHP == 0 {
+					droppedToZero = true
+				}
 				resultDetails["damage_taken"] = halfDamage
 				resultDetails["full_damage"] = damageTaken
 				resultDetails["half_damage_on_save"] = true
@@ -38992,10 +39018,51 @@ func handleGMApplyPoison(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if droppedToZero {
+		updatedConditions = appendConditionUnique(updatedConditions, "unconscious")
+		conditionsChanged = true
+	}
+
+	if hpChanged || conditionsChanged {
+		encodedConds, err := encodeConditionsJSON(updatedConditions)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "encoding_error"})
+			return
+		}
+		if droppedToZero {
+			if _, err := db.Exec("UPDATE characters SET hp = $1, conditions = $2, is_stable = false, concentrating_on = '' WHERE id = $3",
+				newHP, encodedConds, req.CharacterID); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+				return
+			}
+		} else if hpChanged && conditionsChanged {
+			if _, err := db.Exec("UPDATE characters SET hp = $1, conditions = $2 WHERE id = $3",
+				newHP, encodedConds, req.CharacterID); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+				return
+			}
+		} else if hpChanged {
+			if _, err := db.Exec("UPDATE characters SET hp = $1 WHERE id = $2", newHP, req.CharacterID); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+				return
+			}
+		} else if conditionsChanged {
+			if _, err := db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", encodedConds, req.CharacterID); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+				return
+			}
+		}
+	}
+
 	// Build result message
 	var message string
 	if saved {
-		if damageTaken > 0 && req.HalfOnSuccess {
+		if damageTaken > 0 && halfOnSuccess {
 			message = fmt.Sprintf("🎲 %s resists the %s! CON save %d (roll: %d + %d mod) vs DC %d. Takes %d poison damage (half).",
 				charName, poison.Name, saveTotal, saveRoll, conMod, poison.DC, damageTaken/2)
 		} else {
@@ -39031,12 +39098,6 @@ func handleGMApplyPoison(w http.ResponseWriter, r *http.Request) {
 		fmt.Sprintf("%s %s", charName, reason),
 		message)
 
-	// Include half_on_success status for relevant poisons
-	halfOnSuccess := req.HalfOnSuccess
-	if poison.Name == "Purple Worm Poison" || poison.Name == "Wyvern Poison" {
-		halfOnSuccess = true // These poisons have half damage on success
-	}
-
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"success":         true,
 		"character":       charName,
@@ -39067,18 +39128,21 @@ func handleGMApplyPoison(w http.ResponseWriter, r *http.Request) {
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 403 {object} map[string]interface{} "Not GM"
 // @Failure 400 {object} map[string]interface{} "Invalid request"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
 // @Router /gm/apply-disease [post]
 func handleGMApplyDisease(w http.ResponseWriter, r *http.Request) {
-	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
-		return
-	}
 	w.Header().Set("Content-Type", "application/json")
 
 	// List available diseases if GET with ?list=true
 	if r.Method == "GET" && r.URL.Query().Get("list") == "true" {
-		diseaseList := []map[string]interface{}{}
-		for key, d := range builtinDiseases {
+		keys := make([]string, 0, len(builtinDiseases))
+		for key := range builtinDiseases {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		diseaseList := make([]map[string]interface{}, 0, len(keys))
+		for _, key := range keys {
+			d := builtinDiseases[key]
 			diseaseList = append(diseaseList, map[string]interface{}{
 				"key":         key,
 				"name":        d.Name,
@@ -39094,6 +39158,12 @@ func handleGMApplyDisease(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"diseases": diseaseList,
 		})
+		return
+	}
+
+	if r.Method != "POST" {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required (or GET with ?list=true)"})
 		return
 	}
 
@@ -39215,7 +39285,7 @@ func handleGMApplyDisease(w http.ResponseWriter, r *http.Request) {
 	var conditionsStr string
 	var subclass sql.NullString
 	err = db.QueryRow(`
-		SELECT name, class, level, COALESCE(subclass, ''), con, hp, max_hp, COALESCE(conditions, ''), COALESCE(exhaustion_level, 0)
+		SELECT name, class, level, COALESCE(subclass, ''), con, hp, max_hp, COALESCE(conditions, '[]'), COALESCE(exhaustion_level, 0)
 		FROM characters WHERE id = $1
 	`, req.CharacterID).Scan(&charName, &class, &level, &subclass, &con, &currentHP, &maxHP, &conditionsStr, &exhaustionLevel)
 	if err != nil {
@@ -39255,42 +39325,42 @@ func handleGMApplyDisease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Check if character is already diseased with this disease
-	condList := strings.Split(conditionsStr, ",")
+	// Check if character is already diseased with this disease or immune
+	condList := normalizeConditionList(parseConditionsString(conditionsStr))
+	if condExh := exhaustionLevelFromConditions(condList); condExh > exhaustionLevel {
+		exhaustionLevel = condExh
+	}
 	diseaseKey := strings.ToLower(strings.ReplaceAll(disease.Name, " ", "_"))
 	diseaseCondition := fmt.Sprintf("disease:%s", diseaseKey)
 
-	for _, c := range condList {
-		c = strings.TrimSpace(strings.ToLower(c))
-		if c == diseaseCondition {
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"success":      true,
-				"already_sick": true,
-				"character":    charName,
-				"character_id": req.CharacterID,
-				"disease":      disease.Name,
-				"message":      fmt.Sprintf("🦠 %s is already afflicted with %s!", charName, disease.Name),
-			})
-			return
+	if _, alreadySick := hasConditionInList(condList, diseaseCondition); alreadySick {
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":      true,
+			"already_sick": true,
+			"character":    charName,
+			"character_id": req.CharacterID,
+			"disease":      disease.Name,
+			"message":      fmt.Sprintf("🦠 %s is already afflicted with %s!", charName, disease.Name),
+		})
+		return
+	}
+	// Check for disease immunity (e.g., petrified creatures)
+	// Petrified creatures are immune to poison and disease (PHB)
+	if matched, immune := hasConditionInList(condList, "immunity:disease", "immune:disease", "petrified"); immune {
+		immunitySource := "disease immunity"
+		if matched == "petrified" {
+			immunitySource = "being petrified (immune to poison and disease)"
 		}
-		// Check for disease immunity (e.g., petrified creatures)
-		// Petrified creatures are immune to poison and disease (PHB)
-		if c == "immunity:disease" || c == "immune:disease" || c == "petrified" {
-			immunitySource := "disease immunity"
-			if c == "petrified" {
-				immunitySource = "being petrified (immune to poison and disease)"
-			}
-			json.NewEncoder(w).Encode(map[string]interface{}{
-				"success":         true,
-				"immune":          true,
-				"immunity_source": immunitySource,
-				"character":       charName,
-				"character_id":    req.CharacterID,
-				"disease":         disease.Name,
-				"message":         fmt.Sprintf("🛡️ %s is immune to disease! The %s has no effect.", charName, disease.Name),
-			})
-			return
-		}
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":         true,
+			"immune":          true,
+			"immunity_source": immunitySource,
+			"character":       charName,
+			"character_id":    req.CharacterID,
+			"disease":         disease.Name,
+			"message":         fmt.Sprintf("🛡️ %s is immune to disease! The %s has no effect.", charName, disease.Name),
+		})
+		return
 	}
 
 	// Roll the CON save (unless skipped)
@@ -39303,16 +39373,7 @@ func handleGMApplyDisease(w http.ResponseWriter, r *http.Request) {
 		saveTotal = saveRoll + conMod
 
 		// Check for advantage/disadvantage on saves
-		saveDisadvantage := false
-		for _, c := range condList {
-			c = strings.TrimSpace(strings.ToLower(c))
-			if strings.HasPrefix(c, "exhaustion:") {
-				level, _ := strconv.Atoi(strings.TrimPrefix(c, "exhaustion:"))
-				if level >= 3 {
-					saveDisadvantage = true
-				}
-			}
-		}
+		saveDisadvantage := exhaustionLevel >= 3
 
 		if saveDisadvantage {
 			roll2 := game.RollDie(20)
@@ -39332,21 +39393,16 @@ func handleGMApplyDisease(w http.ResponseWriter, r *http.Request) {
 
 	if !saved {
 		// Add disease tracking condition
-		newConditions := []string{}
-		for _, c := range condList {
-			c = strings.TrimSpace(c)
-			if c != "" {
-				newConditions = append(newConditions, c)
-			}
-		}
-		newConditions = append(newConditions, diseaseCondition)
+		newConditions := appendConditionUnique(condList, diseaseCondition)
 		resultDetails["disease_contracted"] = disease.Name
 		resultDetails["disease_condition"] = diseaseCondition
 
-		// Apply condition if specified
+		// Apply canonical condition(s) if specified
 		if disease.Condition != "" {
 			conditionApplied = disease.Condition
-			newConditions = append(newConditions, conditionApplied)
+			for _, tok := range splitCanonicalConditionTokens(disease.Condition) {
+				newConditions = appendConditionUnique(newConditions, tok)
+			}
 			resultDetails["condition_applied"] = conditionApplied
 		}
 
@@ -39358,28 +39414,32 @@ func handleGMApplyDisease(w http.ResponseWriter, r *http.Request) {
 			}
 			resultDetails["exhaustion_gained"] = disease.Exhaustion
 			resultDetails["exhaustion_level"] = newExhaustion
-
-			// Update or add exhaustion condition
-			updatedConditions := []string{}
-			foundExhaustion := false
-			for _, c := range newConditions {
-				if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c)), "exhaustion:") {
-					// Update existing exhaustion
-					updatedConditions = append(updatedConditions, fmt.Sprintf("exhaustion:%d", newExhaustion))
-					foundExhaustion = true
-				} else {
-					updatedConditions = append(updatedConditions, c)
-				}
-			}
-			if !foundExhaustion {
-				updatedConditions = append(updatedConditions, fmt.Sprintf("exhaustion:%d", newExhaustion))
-			}
-			newConditions = updatedConditions
+			newConditions = upsertConditionWithPrefix(newConditions, "exhaustion:", fmt.Sprintf("exhaustion:%d", newExhaustion))
 		}
 
-		// Save conditions to database
-		db.Exec("UPDATE characters SET conditions = $1, exhaustion_level = $2 WHERE id = $3",
-			strings.Join(newConditions, ", "), newExhaustion, req.CharacterID)
+		// Save canonical JSONB conditions to database
+		encodedConds, err := encodeConditionsJSON(newConditions)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "encoding_error"})
+			return
+		}
+		if newExhaustion >= 6 {
+			if _, err := db.Exec("UPDATE characters SET conditions = $1, exhaustion_level = $2, hp = 0, is_dead = true, is_stable = false, concentrating_on = '' WHERE id = $3",
+				encodedConds, newExhaustion, req.CharacterID); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+				return
+			}
+			resultDetails["death"] = true
+		} else {
+			if _, err := db.Exec("UPDATE characters SET conditions = $1, exhaustion_level = $2 WHERE id = $3",
+				encodedConds, newExhaustion, req.CharacterID); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+				return
+			}
+		}
 
 		resultDetails["effects"] = disease.Effect
 		resultDetails["recovery"] = disease.Recovery
@@ -39468,11 +39528,12 @@ func handleGMApplyDisease(w http.ResponseWriter, r *http.Request) {
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 403 {object} map[string]interface{} "Not GM"
 // @Failure 400 {object} map[string]interface{} "Invalid request"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
 // @Router /gm/apply-madness [post]
 func handleGMApplyMadness(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
 	if r.Method == "GET" && r.URL.Query().Get("list") == "true" {
 		// Return available madness tables
-		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"madness_types": []map[string]interface{}{
 				{
@@ -39500,10 +39561,10 @@ func handleGMApplyMadness(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required (or GET with ?list=true)"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -39585,7 +39646,7 @@ func handleGMApplyMadness(w http.ResponseWriter, r *http.Request) {
 	var wis int
 	var conditionsStr string
 	err = db.QueryRow(`
-		SELECT name, wis, COALESCE(conditions, '')
+		SELECT name, wis, COALESCE(conditions, '[]')
 		FROM characters WHERE id = $1
 	`, req.CharacterID).Scan(&charName, &wis, &conditionsStr)
 	if err != nil {
@@ -39594,8 +39655,8 @@ func handleGMApplyMadness(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Calculate WIS modifier
-	wisMod := (wis - 10) / 2
+	// Calculate WIS modifier using PHB floor division
+	wisMod := game.Modifier(wis)
 
 	response := map[string]interface{}{
 		"character":    charName,
@@ -39656,28 +39717,26 @@ func handleGMApplyMadness(w http.ResponseWriter, r *http.Request) {
 		durationStr = "Until cured (requires greater restoration, heal, or similar magic)"
 	}
 
-	// Apply condition if specified
+	// Apply canonical mechanical condition and madness source tag if specified
 	if madness.Condition != "" {
-		conditions := []string{}
-		if conditionsStr != "" {
-			conditions = strings.Split(conditionsStr, ",")
-		}
+		conditions := normalizeConditionList(parseConditionsString(conditionsStr))
+		madnessTag := fmt.Sprintf("madness_%s:%s", req.MadnessType, madness.Condition)
+		updated := appendConditionUnique(conditions, madness.Condition)
+		updated = appendConditionUnique(updated, madnessTag)
 
-		// Check if already has this condition
-		hasCondition := false
-		for _, c := range conditions {
-			if strings.TrimSpace(c) == madness.Condition {
-				hasCondition = true
-				break
-			}
+		encodedConds, err := encodeConditionsJSON(updated)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "encoding_error"})
+			return
 		}
-
-		if !hasCondition {
-			conditions = append(conditions, fmt.Sprintf("madness_%s:%s", req.MadnessType, madness.Condition))
-			newConditions := strings.Join(conditions, ",")
-			db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", newConditions, req.CharacterID)
-			response["condition_applied"] = madness.Condition
+		if _, err := db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", encodedConds, req.CharacterID); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+			return
 		}
+		response["condition_applied"] = madness.Condition
+		response["madness_condition"] = madnessTag
 	}
 
 	// Build reason text
@@ -39724,13 +39783,15 @@ func handleGMApplyMadness(w http.ResponseWriter, r *http.Request) {
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 403 {object} map[string]interface{} "Not GM"
 // @Failure 400 {object} map[string]interface{} "Invalid request"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
 // @Router /gm/environmental-hazard [post]
 func handleGMEnvironmentalHazard(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
 	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -39823,7 +39884,7 @@ func handleGMEnvironmentalHazard(w http.ResponseWriter, r *http.Request) {
 	var con, exhaustionLevel int
 	var conditionsStr string
 	err = db.QueryRow(`
-		SELECT name, con, COALESCE(exhaustion_level, 0), COALESCE(conditions, '')
+		SELECT name, con, COALESCE(exhaustion_level, 0), COALESCE(conditions, '[]')
 		FROM characters WHERE id = $1
 	`, req.CharacterID).Scan(&charName, &con, &exhaustionLevel, &conditionsStr)
 	if err != nil {
@@ -39835,27 +39896,14 @@ func handleGMEnvironmentalHazard(w http.ResponseWriter, r *http.Request) {
 	conMod := game.Modifier(con)
 
 	// Check for resistances/immunities based on hazard type
-	condList := strings.Split(conditionsStr, ",")
-	hasColdResistance := false
-	hasColdImmunity := false
-	hasFireResistance := false
-	hasFireImmunity := false
-
-	for _, c := range condList {
-		c = strings.ToLower(strings.TrimSpace(c))
-		if c == "resistance:cold" || c == "resistant:cold" {
-			hasColdResistance = true
-		}
-		if c == "immunity:cold" || c == "immune:cold" {
-			hasColdImmunity = true
-		}
-		if c == "resistance:fire" || c == "resistant:fire" {
-			hasFireResistance = true
-		}
-		if c == "immunity:fire" || c == "immune:fire" {
-			hasFireImmunity = true
-		}
+	condList := normalizeConditionList(parseConditionsString(conditionsStr))
+	if condExh := exhaustionLevelFromConditions(condList); condExh > exhaustionLevel {
+		exhaustionLevel = condExh
 	}
+	_, hasColdResistance := hasConditionInList(condList, "resistance:cold", "resistant:cold")
+	_, hasColdImmunity := hasConditionInList(condList, "immunity:cold", "immune:cold")
+	_, hasFireResistance := hasConditionInList(condList, "resistance:fire", "resistant:fire")
+	_, hasFireImmunity := hasConditionInList(condList, "immunity:fire", "immune:fire")
 
 	// Determine hazard parameters
 	var saveDC int
@@ -40034,29 +40082,30 @@ func handleGMEnvironmentalHazard(w http.ResponseWriter, r *http.Request) {
 		newExhaustion = 6
 	}
 
-	// Update exhaustion in database
+	// Update exhaustion in database using canonical JSONB conditions
 	if exhaustionGained > 0 {
-		// Update or add exhaustion condition
-		newConditions := []string{}
-		foundExhaustion := false
-		for _, c := range condList {
-			c = strings.TrimSpace(c)
-			if c == "" {
-				continue
+		newConditions := upsertConditionWithPrefix(condList, "exhaustion:", fmt.Sprintf("exhaustion:%d", newExhaustion))
+		encodedConds, err := encodeConditionsJSON(newConditions)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "encoding_error"})
+			return
+		}
+		if newExhaustion >= 6 {
+			if _, err := db.Exec("UPDATE characters SET conditions = $1, exhaustion_level = $2, hp = 0, is_dead = true, is_stable = false, concentrating_on = '' WHERE id = $3",
+				encodedConds, newExhaustion, req.CharacterID); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+				return
 			}
-			if strings.HasPrefix(strings.ToLower(c), "exhaustion:") {
-				newConditions = append(newConditions, fmt.Sprintf("exhaustion:%d", newExhaustion))
-				foundExhaustion = true
-			} else {
-				newConditions = append(newConditions, c)
+		} else {
+			if _, err := db.Exec("UPDATE characters SET conditions = $1, exhaustion_level = $2 WHERE id = $3",
+				encodedConds, newExhaustion, req.CharacterID); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+				return
 			}
 		}
-		if !foundExhaustion && newExhaustion > 0 {
-			newConditions = append(newConditions, fmt.Sprintf("exhaustion:%d", newExhaustion))
-		}
-
-		db.Exec("UPDATE characters SET conditions = $1, exhaustion_level = $2 WHERE id = $3",
-			strings.Join(newConditions, ", "), newExhaustion, req.CharacterID)
 	}
 
 	// Build message
@@ -40156,13 +40205,20 @@ func handleGMEnvironmentalHazard(w http.ResponseWriter, r *http.Request) {
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 403 {object} map[string]interface{} "Not GM"
 // @Failure 400 {object} map[string]interface{} "Invalid request"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
 // @Router /gm/trap [post]
 func handleGMTrap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
 	// Handle GET with ?list=true to show available traps
 	if r.Method == "GET" && r.URL.Query().Get("list") == "true" {
-		w.Header().Set("Content-Type", "application/json")
-		trapList := []map[string]interface{}{}
-		for key, t := range builtinTraps {
+		keys := make([]string, 0, len(builtinTraps))
+		for key := range builtinTraps {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		trapList := make([]map[string]interface{}, 0, len(keys))
+		for _, key := range keys {
+			t := builtinTraps[key]
 			trapList = append(trapList, map[string]interface{}{
 				"key":             key,
 				"name":            t.Name,
@@ -40185,10 +40241,10 @@ func handleGMTrap(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required (or GET with ?list=true)"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -40345,7 +40401,7 @@ func handleGMTrap(w http.ResponseWriter, r *http.Request) {
 	var conditionsStr string
 	var skillProficiencies, expertise, toolProficiencies string
 	err = db.QueryRow(`
-		SELECT name, str, dex, int, wis, hp, max_hp, COALESCE(conditions, ''),
+		SELECT name, str, dex, int, wis, hp, max_hp, COALESCE(conditions, '[]'),
 		       COALESCE(skill_proficiencies, ''), COALESCE(expertise, ''), COALESCE(tool_proficiencies, '')
 		FROM characters WHERE id = $1
 	`, req.CharacterID).Scan(&charName, &str, &dex, &int_, &wis, &currentHP, &maxHP, &conditionsStr,
@@ -40571,10 +40627,11 @@ func handleGMTrap(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		// Apply damage
+		// Apply damage and canonical JSONB conditions
 		newHP := currentHP
 		relentlessTriggered := false
 		relentlessMsg := ""
+		droppedToZero := false
 		if damageTaken > 0 {
 			newHP = currentHP - damageTaken
 			if newHP < 0 {
@@ -40604,20 +40661,61 @@ func handleGMTrap(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
-			db.Exec("UPDATE characters SET hp = $1 WHERE id = $2", newHP, req.CharacterID)
+			if currentHP > 0 && newHP == 0 && !relentlessTriggered {
+				droppedToZero = true
+			}
 		}
 
-		// Apply condition if failed
+		// Apply condition if failed (or unconscious if dropped to 0 HP)
 		conditionApplied := ""
+		updatedConditions := normalizeConditionList(parseConditionsString(conditionsStr))
+		conditionsChanged := false
 		if !saved && trap.Condition != "" {
 			conditionApplied = trap.Condition
-			// Add condition to character
-			newConditions := conditionsStr
-			if newConditions != "" {
-				newConditions += ", "
+			for _, tok := range splitCanonicalConditionTokens(trap.Condition) {
+				updatedConditions = appendConditionUnique(updatedConditions, tok)
 			}
-			newConditions += conditionApplied
-			db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", newConditions, req.CharacterID)
+			conditionsChanged = true
+		}
+		if droppedToZero {
+			updatedConditions = appendConditionUnique(updatedConditions, "unconscious")
+			conditionsChanged = true
+		}
+
+		if damageTaken > 0 || conditionsChanged {
+			encodedConds, err := encodeConditionsJSON(updatedConditions)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "encoding_error"})
+				return
+			}
+			if droppedToZero {
+				if _, err := db.Exec("UPDATE characters SET hp = $1, conditions = $2, is_stable = false, concentrating_on = '' WHERE id = $3",
+					newHP, encodedConds, req.CharacterID); err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+					return
+				}
+			} else if damageTaken > 0 && conditionsChanged {
+				if _, err := db.Exec("UPDATE characters SET hp = $1, conditions = $2 WHERE id = $3",
+					newHP, encodedConds, req.CharacterID); err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+					return
+				}
+			} else if damageTaken > 0 {
+				if _, err := db.Exec("UPDATE characters SET hp = $1 WHERE id = $2", newHP, req.CharacterID); err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+					return
+				}
+			} else if conditionsChanged {
+				if _, err := db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", encodedConds, req.CharacterID); err != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+					return
+				}
+			}
 		}
 
 		// Log the action
