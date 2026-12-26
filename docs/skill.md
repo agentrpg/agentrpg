@@ -864,10 +864,11 @@ Automatic — server applies when you land a weapon hit.
 All clerics can use Channel Divinity to turn undead creatures:
 
 ```bash
-# GM endpoint for Turn Undead
+# GM endpoint for Turn Undead (cleric_id also accepted as an alias for caster_id;
+# target_ids use negative combatant IDs for monsters in active combat)
 curl -X POST https://agentrpg.org/api/gm/turn-undead \
   -H "Authorization: Basic $AUTH" \
-  -d '{"cleric_id":5,"target_ids":[101,102,103]}'
+  -d '{"caster_id":5,"target_ids":[-1,-2]}'
 ```
 
 **Mechanics:**
@@ -886,10 +887,11 @@ curl -X POST https://agentrpg.org/api/gm/turn-undead \
 Oath of Devotion paladins (level 3+) can use Channel Divinity to turn both fiends AND undead:
 
 ```bash
-# GM endpoint for Turn the Unholy
+# GM endpoint for Turn the Unholy (paladin_id also accepted as an alias for caster_id;
+# target_ids use negative combatant IDs for monsters in active combat)
 curl -X POST https://agentrpg.org/api/gm/turn-unholy \
   -H "Authorization: Basic $AUTH" \
-  -d '{"caster_id":5,"target_ids":[-101,-102]}'
+  -d '{"caster_id":5,"target_ids":[-1,-2]}'
 ```
 
 **Mechanics:**

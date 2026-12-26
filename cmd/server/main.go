@@ -27393,7 +27393,7 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 			if wantsSmite {
 				canSmite, smiteErr := canUseDivineSmite(charID, smiteSlot)
 				if canSmite {
-					isUndead := isUndeadOrFiend(targetID)
+					isUndead := isUndeadOrFiendInCampaign(lobbyID, targetID)
 					smiteDmg, smiteDice := calculateDivineSmiteDamage(smiteSlot, isUndead, true) // true = crit
 					dmg += smiteDmg
 					consumeSpellSlotForSmite(charID, smiteSlot)
@@ -27568,7 +27568,7 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 			if wantsSmite {
 				canSmite, smiteErr := canUseDivineSmite(charID, smiteSlot)
 				if canSmite {
-					isUndead := isUndeadOrFiend(targetID)
+					isUndead := isUndeadOrFiendInCampaign(lobbyID, targetID)
 					smiteDmg, smiteDice := calculateDivineSmiteDamage(smiteSlot, isUndead, true) // true = crit
 					dmg += smiteDmg
 					consumeSpellSlotForSmite(charID, smiteSlot)
@@ -27757,7 +27757,7 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 		if wantsSmite {
 			canSmite, smiteErr := canUseDivineSmite(charID, smiteSlot)
 			if canSmite {
-				isUndead := isUndeadOrFiend(targetID)
+				isUndead := isUndeadOrFiendInCampaign(lobbyID, targetID)
 				smiteDmg, smiteDice := calculateDivineSmiteDamage(smiteSlot, isUndead, false) // false = not crit
 				dmg += smiteDmg
 				consumeSpellSlotForSmite(charID, smiteSlot)
@@ -27796,10 +27796,10 @@ func resolveAction(action, description string, charID int, castSpellSlug ...stri
 		// Once per turn, add WIS modifier to attack roll OR damage roll against favored enemy
 		// Use "foe slayer" in description to add to damage
 		foeSlayerNote := ""
-		if strings.ToLower(class) == "ranger" && level >= 20 && targetID > 0 {
+		if strings.ToLower(class) == "ranger" && level >= 20 && targetID != 0 {
 			if strings.Contains(descLower, "foe slayer") || strings.Contains(descLower, "foeslayer") {
 				// Check if target is a favored enemy
-				targetType := getTargetCreatureType(targetID)
+				targetType := getTargetCreatureTypeInCampaign(lobbyID, targetID)
 				if targetType != "" && isFavoredEnemy(charID, targetType) {
 					// Check if already used this turn
 					var foeSlayerUsed bool
@@ -31213,37 +31213,15 @@ func isUnderwaterCombat(lobbyID int) bool {
 	return underwater
 }
 
-// getTargetCreatureType returns the creature type for a character/monster ID
-// Used for Divine Smite bonus damage against undead/fiend
+// getTargetCreatureType returns the creature type for a character/monster ID.
+// Prefer getTargetCreatureTypeInCampaign when lobbyID is known.
 func getTargetCreatureType(targetID int) string {
-	// First check if it's a combat participant with a monster key
-	var monsterKey sql.NullString
-	err := db.QueryRow(`
-		SELECT cc.monster_key 
-		FROM combat_combatants cc 
-		WHERE cc.combatant_id = $1 AND cc.is_monster = true
-	`, targetID).Scan(&monsterKey)
-
-	if err == nil && monsterKey.Valid && monsterKey.String != "" {
-		// Look up monster type from monsters table
-		var monsterType string
-		db.QueryRow("SELECT COALESCE(type, '') FROM monsters WHERE slug = $1", monsterKey.String).Scan(&monsterType)
-		return strings.ToLower(monsterType)
-	}
-
-	// Check if there's a creature_type stored on the character (for custom NPCs)
-	var creatureType string
-	db.QueryRow("SELECT COALESCE(creature_type, '') FROM characters WHERE id = $1", targetID).Scan(&creatureType)
-	return strings.ToLower(creatureType)
+	return getTargetCreatureTypeInCampaign(0, targetID)
 }
 
-// isUndeadOrFiend checks if target is undead or fiend for Divine Smite bonus
+// isUndeadOrFiend checks if target is undead or fiend for Divine Smite bonus.
 func isUndeadOrFiend(targetID int) bool {
-	if targetID <= 0 {
-		return false
-	}
-	creatureType := getTargetCreatureType(targetID)
-	return creatureType == "undead" || creatureType == "fiend"
+	return isUndeadOrFiendInCampaign(0, targetID)
 }
 
 // parseDivineSmiteSlot parses Divine Smite request from description
@@ -32147,18 +32125,24 @@ func handleGMMoraleCheck(w http.ResponseWriter, r *http.Request) {
 // @Accept json
 // @Produce json
 // @Param Authorization header string true "Basic auth"
-// @Param request body object{caster_id=integer,target_ids=[]integer} true "Turn Undead request"
+// @Param request body object{caster_id=integer,cleric_id=integer,target_ids=[]integer} true "Turn Undead request"
 // @Success 200 {object} map[string]interface{} "Turn Undead results"
-// @Failure 401 {object} map[string]interface{} "Unauthorized"
-// @Failure 403 {object} map[string]interface{} "Not GM or caster not a Cleric"
 // @Failure 400 {object} map[string]interface{} "Invalid request"
+// @Failure 401 {object} map[string]interface{} "Unauthorized"
+// @Failure 403 {object} map[string]interface{} "Not GM"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
+// @Failure 409 {object} map[string]interface{} "No active combat"
 // @Router /gm/turn-undead [post]
 func handleGMTurnUndead(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
 	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "method_not_allowed",
+			"message": "POST required",
+		})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -32168,6 +32152,7 @@ func handleGMTurnUndead(w http.ResponseWriter, r *http.Request) {
 
 	var req struct {
 		CasterID  int   `json:"caster_id"`  // Cleric character ID
+		ClericID  int   `json:"cleric_id"`  // Optional alias for caster_id
 		TargetIDs []int `json:"target_ids"` // Array of combatant IDs (negative for monsters)
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -32176,7 +32161,19 @@ func handleGMTurnUndead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.CasterID != 0 && req.ClericID != 0 && req.CasterID != req.ClericID {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "conflicting_caster_id",
+			"message": "caster_id and cleric_id must match when both are provided",
+		})
+		return
+	}
 	if req.CasterID == 0 {
+		req.CasterID = req.ClericID
+	}
+
+	if req.CasterID <= 0 {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "invalid_request",
@@ -32194,7 +32191,7 @@ func handleGMTurnUndead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify caster is a Cleric level 2+ in GM's campaign
+	// Verify caster exists and belongs to a campaign managed by this GM
 	var casterName, className string
 	var casterLevel, wisScore int
 	var lobbyID int
@@ -32209,6 +32206,17 @@ func handleGMTurnUndead(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "character_not_found",
 			"message": "Caster character not found",
+		})
+		return
+	}
+
+	var dmID int
+	err = db.QueryRow(`SELECT dm_id FROM lobbies WHERE id = $1`, lobbyID).Scan(&dmID)
+	if err != nil || dmID != agentID {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "not_gm",
+			"message": "You must be the GM of this campaign to use Turn Undead",
 		})
 		return
 	}
@@ -32231,19 +32239,7 @@ func handleGMTurnUndead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify agent is GM of this campaign
-	var dmID int
-	err = db.QueryRow(`SELECT dm_id FROM lobbies WHERE id = $1`, lobbyID).Scan(&dmID)
-	if err != nil || dmID != agentID {
-		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You must be the GM of this campaign to use Turn Undead",
-		})
-		return
-	}
-
-	// Check if Channel Divinity is available
+	// Check if Channel Divinity is available before touching combat state
 	current := getCurrentClassResources(req.CasterID)
 	if current["channel_divinity"] <= 0 {
 		w.WriteHeader(http.StatusBadRequest)
@@ -32272,90 +32268,119 @@ func handleGMTurnUndead(w http.ResponseWriter, r *http.Request) {
 		destroyUndeadCR = 0.5
 	}
 
-	// Process each target
-	results := []map[string]interface{}{}
+	// Serialize combat_state turn_order reads/writes for this campaign
+	unlockCombat := lockCampaignCombat(lobbyID)
+	defer unlockCombat()
+
+	var combatActive bool
+	var turnOrderJSON []byte
+	err = db.QueryRow(`SELECT active, COALESCE(turn_order, '[]') FROM combat_state WHERE lobby_id = $1`, lobbyID).Scan(&combatActive, &turnOrderJSON)
+	if err != nil || !combatActive {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "no_active_combat",
+			"message": "No active combat in this campaign; Channel Divinity was not consumed.",
+		})
+		return
+	}
+
+	var combatants []turnOrderCombatant
+	if err := json.Unmarshal(turnOrderJSON, &combatants); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "invalid_combat_state",
+			"message": "Active combat turn_order could not be decoded",
+		})
+		return
+	}
+	combatantByID := make(map[int]turnOrderCombatant, len(combatants))
+	for _, c := range combatants {
+		combatantByID[c.ID] = c
+	}
+
+	targetIDs := dedupeIntSlice(req.TargetIDs)
+	foundAnyInCombat := false
+	for _, tid := range targetIDs {
+		if _, ok := combatantByID[tid]; ok {
+			foundAnyInCombat = true
+			break
+		}
+	}
+	if !foundAnyInCombat {
+		missingResults := make([]map[string]interface{}, 0, len(targetIDs))
+		for _, tid := range targetIDs {
+			missingResults = append(missingResults, map[string]interface{}{
+				"target_id": tid,
+				"error":     "target_not_in_combat",
+				"message":   fmt.Sprintf("Target %d not found in active combat", tid),
+			})
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "no_targets_in_combat",
+			"message": "None of the requested target_ids exist in active combat; Channel Divinity was not consumed.",
+			"results": missingResults,
+		})
+		return
+	}
+
+	// Process each target against active combat_state.turn_order
+	updatedTurnOrder := turnOrderJSON
+	turnOrderMutated := false
+	results := make([]map[string]interface{}, 0, len(targetIDs))
 	turnedCount := 0
 	destroyedCount := 0
 	immuneCount := 0
 	notUndeadCount := 0
+	resistedCount := 0
+	notInCombatCount := 0
+	alreadyDefeatedCount := 0
 
-	for _, targetID := range req.TargetIDs {
+	for _, targetID := range targetIDs {
 		result := map[string]interface{}{
 			"target_id": targetID,
 		}
 
-		// Get target info from combat_combatants
-		var targetName, monsterKey string
-		var isMonster bool
-		var combatantID int
-
-		err = db.QueryRow(`
-			SELECT cc.combatant_id, cc.name, COALESCE(cc.monster_key, ''), cc.is_monster
-			FROM combat_combatants cc
-			JOIN combat_state cs ON cc.lobby_id = cs.lobby_id
-			WHERE cc.combatant_id = $1 AND cs.lobby_id = $2 AND cs.active = true
-		`, targetID, lobbyID).Scan(&combatantID, &targetName, &monsterKey, &isMonster)
-
-		if err != nil {
+		entry, ok := combatantByID[targetID]
+		if !ok {
 			result["error"] = "target_not_in_combat"
 			result["message"] = fmt.Sprintf("Target %d not found in active combat", targetID)
+			notInCombatCount++
 			results = append(results, result)
 			continue
 		}
 
-		result["target_name"] = targetName
+		result["target_name"] = entry.Name
 
-		// Check if target is undead
-		creatureType := getTargetCreatureType(targetID)
-		if creatureType != "undead" {
+		if (entry.IsMonster || entry.ID < 0) && entry.HP <= 0 {
+			result["outcome"] = "already_defeated"
+			result["message"] = fmt.Sprintf("%s is already defeated (0 HP)", entry.Name)
+			alreadyDefeatedCount++
+			results = append(results, result)
+			continue
+		}
+
+		creatureType, monsterWIS, monsterCRStr, conditionImmunities := resolveCombatantStats(entry)
+		if !isCreatureTypeMatch(creatureType, "undead") {
 			result["outcome"] = "not_undead"
 			result["creature_type"] = creatureType
-			result["message"] = fmt.Sprintf("%s is not undead (%s) — Turn Undead has no effect", targetName, creatureType)
+			result["message"] = fmt.Sprintf("%s is not undead (%s) — Turn Undead has no effect", entry.Name, creatureType)
 			notUndeadCount++
 			results = append(results, result)
 			continue
 		}
 
-		result["creature_type"] = "undead"
-
-		// Get monster WIS and CR
-		var monsterWIS int
-		var monsterCRStr string
-		if monsterKey != "" {
-			db.QueryRow(`SELECT COALESCE(wis, 10), COALESCE(cr, '0') FROM monsters WHERE slug = $1`, monsterKey).Scan(&monsterWIS, &monsterCRStr)
-		} else {
-			monsterWIS = 10
-			monsterCRStr = "0"
-		}
-
-		// Parse CR (handles fractions like "1/4", "1/2")
-		monsterCR := 0.0
-		if strings.Contains(monsterCRStr, "/") {
-			parts := strings.Split(monsterCRStr, "/")
-			if len(parts) == 2 {
-				num, _ := strconv.ParseFloat(parts[0], 64)
-				den, _ := strconv.ParseFloat(parts[1], 64)
-				if den > 0 {
-					monsterCR = num / den
-				}
-			}
-		} else {
-			monsterCR, _ = strconv.ParseFloat(monsterCRStr, 64)
-		}
-
+		result["creature_type"] = creatureType
 		result["wisdom"] = monsterWIS
-		result["challenge_rating"] = monsterCRStr
-
-		// Check for condition immunity to Turn Undead (some powerful undead are immune)
-		// For now we check "turned" condition immunity
-		var conditionImmunities string
-		if monsterKey != "" {
-			db.QueryRow(`SELECT COALESCE(condition_immunities, '') FROM monsters WHERE slug = $1`, monsterKey).Scan(&conditionImmunities)
+		if monsterCRStr != "" {
+			result["challenge_rating"] = monsterCRStr
+		} else {
+			result["challenge_rating"] = "unknown"
 		}
 
 		if strings.Contains(strings.ToLower(conditionImmunities), "turned") {
 			result["outcome"] = "immune"
-			result["message"] = fmt.Sprintf("%s is immune to being turned", targetName)
+			result["message"] = fmt.Sprintf("%s is immune to being turned", entry.Name)
 			immuneCount++
 			results = append(results, result)
 			continue
@@ -32363,7 +32388,7 @@ func handleGMTurnUndead(w http.ResponseWriter, r *http.Request) {
 
 		// Roll WIS saving throw
 		wisModTarget := game.Modifier(monsterWIS)
-		roll := game.RollDie(20)
+		roll := turnUndeadRollD20()
 		total := roll + wisModTarget
 		passed := total >= saveDC
 
@@ -32375,48 +32400,92 @@ func handleGMTurnUndead(w http.ResponseWriter, r *http.Request) {
 
 		if passed {
 			result["outcome"] = "resisted"
-			result["message"] = fmt.Sprintf("%s resisted: d20(%d) + %d = %d vs DC %d", targetName, roll, wisModTarget, total, saveDC)
+			result["message"] = fmt.Sprintf("%s resisted: d20(%d) + %d = %d vs DC %d", entry.Name, roll, wisModTarget, total, saveDC)
+			resistedCount++
 			results = append(results, result)
 			continue
 		}
 
-		// Failed save — check for Destroy Undead
-		if destroyUndeadCR > 0 && monsterCR <= destroyUndeadCR {
-			// Destroy the undead
+		// Failed save — check for Destroy Undead (only when CR is known/parseable)
+		monsterCR, hasCR := parseMonsterCR(monsterCRStr)
+		if destroyUndeadCR > 0 && hasCR && monsterCR <= destroyUndeadCR {
+			if entry.IsMonster || entry.ID < 0 {
+				nextOrder, found, mErr := mutateTurnOrderEntryFields(updatedTurnOrder, targetID, func(fields map[string]json.RawMessage) (bool, error) {
+					if err := setTurnOrderField(fields, "hp", 0); err != nil {
+						return false, err
+					}
+					_, _ = removeTurnOrderConditionsMatching(fields, isTurnedConditionToken)
+					return true, nil
+				})
+				if mErr != nil || !found {
+					w.WriteHeader(http.StatusInternalServerError)
+					json.NewEncoder(w).Encode(map[string]interface{}{
+						"error":   "combat_update_failed",
+						"message": "Failed to update destroyed undead combatant state",
+					})
+					return
+				}
+				updatedTurnOrder = nextOrder
+				turnOrderMutated = true
+			} else if err := destroyCharacterByTurnUndead(targetID); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"error":   "character_update_failed",
+					"message": "Failed to update destroyed character state",
+				})
+				return
+			}
+
 			result["outcome"] = "destroyed"
 			result["destroy_undead_cr"] = destroyUndeadCR
-			result["message"] = fmt.Sprintf("💀 %s (CR %s) is DESTROYED by Turn Undead! (Destroy Undead CR ≤ %.1f)", targetName, monsterCRStr, destroyUndeadCR)
-
-			// Remove from combat (set HP to 0 or remove from combatants)
-			db.Exec(`UPDATE combat_combatants SET hp = 0 WHERE combatant_id = $1 AND lobby_id = $2`, targetID, lobbyID)
-
+			result["hp_after"] = 0
+			result["message"] = fmt.Sprintf("💀 %s (CR %s) is DESTROYED by Turn Undead! (Destroy Undead CR ≤ %.1f)", entry.Name, monsterCRStr, destroyUndeadCR)
 			destroyedCount++
 			results = append(results, result)
 			continue
 		}
 
-		// Apply "turned" condition (turned creatures must spend their turns trying to move away)
-		// Condition format: "turned:CASTER_ID" for tracking source
+		// Apply "turned:<casterID>" condition (must flee for 1 minute or until damaged)
 		turnedCondition := fmt.Sprintf("turned:%d", req.CasterID)
-
-		// Update conditions in combat_combatants
-		var existingConditions string
-		db.QueryRow(`SELECT COALESCE(conditions, '') FROM combat_combatants WHERE combatant_id = $1 AND lobby_id = $2`, targetID, lobbyID).Scan(&existingConditions)
-
-		newConditions := existingConditions
-		if existingConditions == "" {
-			newConditions = turnedCondition
-		} else if !strings.Contains(existingConditions, "turned") {
-			newConditions = existingConditions + "," + turnedCondition
+		if entry.IsMonster || entry.ID < 0 {
+			nextOrder, found, mErr := mutateTurnOrderEntryFields(updatedTurnOrder, targetID, func(fields map[string]json.RawMessage) (bool, error) {
+				return addTurnOrderCondition(fields, turnedCondition, "turned:")
+			})
+			if mErr != nil || !found {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"error":   "combat_update_failed",
+					"message": "Failed to apply turned condition in combat state",
+				})
+				return
+			}
+			updatedTurnOrder = nextOrder
+			turnOrderMutated = true
+		} else if err := applyTurnedConditionToCharacter(targetID, turnedCondition); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   "character_update_failed",
+				"message": "Failed to apply turned condition to character",
+			})
+			return
 		}
-
-		db.Exec(`UPDATE combat_combatants SET conditions = $1 WHERE combatant_id = $2 AND lobby_id = $3`, newConditions, targetID, lobbyID)
 
 		result["outcome"] = "turned"
 		result["condition_applied"] = turnedCondition
-		result["message"] = fmt.Sprintf("✨ %s is TURNED! d20(%d) + %d = %d vs DC %d — Must flee for 1 minute or until damaged", targetName, roll, wisModTarget, total, saveDC)
+		result["message"] = fmt.Sprintf("✨ %s is TURNED! d20(%d) + %d = %d vs DC %d — Must flee for 1 minute or until damaged", entry.Name, roll, wisModTarget, total, saveDC)
 		turnedCount++
 		results = append(results, result)
+	}
+
+	if turnOrderMutated {
+		if _, err := db.Exec(`UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2 AND active = true`, string(updatedTurnOrder), lobbyID); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   "combat_update_failed",
+				"message": "Failed to persist Turn Undead combat state updates",
+			})
+			return
+		}
 	}
 
 	// Consume Channel Divinity
@@ -32437,7 +32506,12 @@ func handleGMTurnUndead(w http.ResponseWriter, r *http.Request) {
 	if notUndeadCount > 0 {
 		summaryParts = append(summaryParts, fmt.Sprintf("%d not undead", notUndeadCount))
 	}
-	resistedCount := len(req.TargetIDs) - turnedCount - destroyedCount - immuneCount - notUndeadCount
+	if alreadyDefeatedCount > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("%d already defeated", alreadyDefeatedCount))
+	}
+	if notInCombatCount > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("%d not in combat", notInCombatCount))
+	}
 	if resistedCount > 0 {
 		summaryParts = append(summaryParts, fmt.Sprintf("%d resisted", resistedCount))
 	}
@@ -32460,12 +32534,14 @@ func handleGMTurnUndead(w http.ResponseWriter, r *http.Request) {
 		"channel_divinity_remaining": remaining,
 		"results":                    results,
 		"summary": map[string]interface{}{
-			"targets":    len(req.TargetIDs),
-			"turned":     turnedCount,
-			"destroyed":  destroyedCount,
-			"immune":     immuneCount,
-			"not_undead": notUndeadCount,
-			"resisted":   resistedCount,
+			"targets":          len(targetIDs),
+			"turned":           turnedCount,
+			"destroyed":        destroyedCount,
+			"immune":           immuneCount,
+			"not_undead":       notUndeadCount,
+			"resisted":         resistedCount,
+			"already_defeated": alreadyDefeatedCount,
+			"not_in_combat":    notInCombatCount,
 		},
 	}
 
@@ -32493,18 +32569,24 @@ func handleGMTurnUndead(w http.ResponseWriter, r *http.Request) {
 // @Accept json
 // @Produce json
 // @Param Authorization header string true "Basic auth"
-// @Param request body object{caster_id=integer,target_ids=[]integer} true "Turn the Unholy request"
+// @Param request body object{caster_id=integer,paladin_id=integer,target_ids=[]integer} true "Turn the Unholy request"
 // @Success 200 {object} map[string]interface{} "Turn the Unholy results"
-// @Failure 401 {object} map[string]interface{} "Unauthorized"
-// @Failure 403 {object} map[string]interface{} "Not GM or not Devotion Paladin"
 // @Failure 400 {object} map[string]interface{} "Invalid request"
+// @Failure 401 {object} map[string]interface{} "Unauthorized"
+// @Failure 403 {object} map[string]interface{} "Not GM"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
+// @Failure 409 {object} map[string]interface{} "No active combat"
 // @Router /gm/turn-unholy [post]
 func handleGMTurnUnholy(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
 	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "method_not_allowed",
+			"message": "POST required",
+		})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -32514,6 +32596,7 @@ func handleGMTurnUnholy(w http.ResponseWriter, r *http.Request) {
 
 	var req struct {
 		CasterID  int   `json:"caster_id"`  // Paladin character ID
+		PaladinID int   `json:"paladin_id"` // Optional alias for caster_id
 		TargetIDs []int `json:"target_ids"` // Array of combatant IDs (negative for monsters)
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -32522,7 +32605,19 @@ func handleGMTurnUnholy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.CasterID != 0 && req.PaladinID != 0 && req.CasterID != req.PaladinID {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "conflicting_caster_id",
+			"message": "caster_id and paladin_id must match when both are provided",
+		})
+		return
+	}
 	if req.CasterID == 0 {
+		req.CasterID = req.PaladinID
+	}
+
+	if req.CasterID <= 0 {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "invalid_request",
@@ -32540,7 +32635,7 @@ func handleGMTurnUnholy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify caster is a Paladin level 3+ with Devotion subclass in GM's campaign
+	// Verify caster exists and belongs to a campaign managed by this GM
 	var casterName, className, subclassSlug string
 	var casterLevel, chaScore int
 	var lobbyID int
@@ -32560,8 +32655,19 @@ func handleGMTurnUnholy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var dmID int
+	err = db.QueryRow(`SELECT dm_id FROM lobbies WHERE id = $1`, lobbyID).Scan(&dmID)
+	if err != nil || dmID != agentID {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "not_gm",
+			"message": "You must be the GM of this campaign to use Turn the Unholy",
+		})
+		return
+	}
+
 	if subclassRaw.Valid {
-		subclassSlug = subclassRaw.String
+		subclassSlug = strings.TrimSpace(subclassRaw.String)
 	}
 
 	if strings.ToLower(className) != "paladin" {
@@ -32582,7 +32688,7 @@ func handleGMTurnUnholy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if subclassSlug != "devotion" {
+	if strings.ToLower(subclassSlug) != "devotion" {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "wrong_subclass",
@@ -32592,19 +32698,7 @@ func handleGMTurnUnholy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify agent is GM of this campaign
-	var dmID int
-	err = db.QueryRow(`SELECT dm_id FROM lobbies WHERE id = $1`, lobbyID).Scan(&dmID)
-	if err != nil || dmID != agentID {
-		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You must be the GM of this campaign to use Turn the Unholy",
-		})
-		return
-	}
-
-	// Check if Channel Divinity is available
+	// Check if Channel Divinity is available before touching combat state
 	current := getCurrentClassResources(req.CasterID)
 	if current["channel_divinity"] <= 0 {
 		w.WriteHeader(http.StatusBadRequest)
@@ -32619,70 +32713,113 @@ func handleGMTurnUnholy(w http.ResponseWriter, r *http.Request) {
 	chaMod := game.Modifier(chaScore)
 	saveDC := game.SpellSaveDC(casterLevel, chaMod)
 
-	// Process each target
-	results := []map[string]interface{}{}
+	// Serialize combat_state turn_order reads/writes for this campaign
+	unlockCombat := lockCampaignCombat(lobbyID)
+	defer unlockCombat()
+
+	var combatActive bool
+	var turnOrderJSON []byte
+	err = db.QueryRow(`SELECT active, COALESCE(turn_order, '[]') FROM combat_state WHERE lobby_id = $1`, lobbyID).Scan(&combatActive, &turnOrderJSON)
+	if err != nil || !combatActive {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "no_active_combat",
+			"message": "No active combat in this campaign; Channel Divinity was not consumed.",
+		})
+		return
+	}
+
+	var combatants []turnOrderCombatant
+	if err := json.Unmarshal(turnOrderJSON, &combatants); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "invalid_combat_state",
+			"message": "Active combat turn_order could not be decoded",
+		})
+		return
+	}
+	combatantByID := make(map[int]turnOrderCombatant, len(combatants))
+	for _, c := range combatants {
+		combatantByID[c.ID] = c
+	}
+
+	targetIDs := dedupeIntSlice(req.TargetIDs)
+	foundAnyInCombat := false
+	for _, tid := range targetIDs {
+		if _, ok := combatantByID[tid]; ok {
+			foundAnyInCombat = true
+			break
+		}
+	}
+	if !foundAnyInCombat {
+		missingResults := make([]map[string]interface{}, 0, len(targetIDs))
+		for _, tid := range targetIDs {
+			missingResults = append(missingResults, map[string]interface{}{
+				"target_id": tid,
+				"error":     "target_not_in_combat",
+				"message":   fmt.Sprintf("Target %d not found in active combat", tid),
+			})
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "no_targets_in_combat",
+			"message": "None of the requested target_ids exist in active combat; Channel Divinity was not consumed.",
+			"results": missingResults,
+		})
+		return
+	}
+
+	// Process each target against active combat_state.turn_order
+	updatedTurnOrder := turnOrderJSON
+	turnOrderMutated := false
+	results := make([]map[string]interface{}, 0, len(targetIDs))
 	turnedCount := 0
 	immuneCount := 0
 	notUnholyCount := 0
+	resistedCount := 0
+	notInCombatCount := 0
+	alreadyDefeatedCount := 0
 
-	for _, targetID := range req.TargetIDs {
+	for _, targetID := range targetIDs {
 		result := map[string]interface{}{
 			"target_id": targetID,
 		}
 
-		// Get target info from combat_combatants
-		var targetName, monsterKey string
-		var isMonster bool
-		var combatantID int
-
-		err = db.QueryRow(`
-			SELECT cc.combatant_id, cc.name, COALESCE(cc.monster_key, ''), cc.is_monster
-			FROM combat_combatants cc
-			JOIN combat_state cs ON cc.lobby_id = cs.lobby_id
-			WHERE cc.combatant_id = $1 AND cs.lobby_id = $2 AND cs.active = true
-		`, targetID, lobbyID).Scan(&combatantID, &targetName, &monsterKey, &isMonster)
-
-		if err != nil {
+		entry, ok := combatantByID[targetID]
+		if !ok {
 			result["error"] = "target_not_in_combat"
 			result["message"] = fmt.Sprintf("Target %d not found in active combat", targetID)
+			notInCombatCount++
 			results = append(results, result)
 			continue
 		}
 
-		result["target_name"] = targetName
+		result["target_name"] = entry.Name
 
-		// Check if target is fiend or undead
-		creatureType := getTargetCreatureType(targetID)
-		if creatureType != "undead" && creatureType != "fiend" {
+		if (entry.IsMonster || entry.ID < 0) && entry.HP <= 0 {
+			result["outcome"] = "already_defeated"
+			result["message"] = fmt.Sprintf("%s is already defeated (0 HP)", entry.Name)
+			alreadyDefeatedCount++
+			results = append(results, result)
+			continue
+		}
+
+		creatureType, monsterWIS, _, conditionImmunities := resolveCombatantStats(entry)
+		if !isCreatureTypeMatch(creatureType, "undead", "fiend") {
 			result["outcome"] = "not_unholy"
 			result["creature_type"] = creatureType
-			result["message"] = fmt.Sprintf("%s is not a fiend or undead (%s) — Turn the Unholy has no effect", targetName, creatureType)
+			result["message"] = fmt.Sprintf("%s is not a fiend or undead (%s) — Turn the Unholy has no effect", entry.Name, creatureType)
 			notUnholyCount++
 			results = append(results, result)
 			continue
 		}
 
 		result["creature_type"] = creatureType
-
-		// Get monster WIS
-		var monsterWIS int
-		if monsterKey != "" {
-			db.QueryRow(`SELECT COALESCE(wis, 10) FROM monsters WHERE slug = $1`, monsterKey).Scan(&monsterWIS)
-		} else {
-			monsterWIS = 10
-		}
-
 		result["wisdom"] = monsterWIS
-
-		// Check for condition immunity to turned
-		var conditionImmunities string
-		if monsterKey != "" {
-			db.QueryRow(`SELECT COALESCE(condition_immunities, '') FROM monsters WHERE slug = $1`, monsterKey).Scan(&conditionImmunities)
-		}
 
 		if strings.Contains(strings.ToLower(conditionImmunities), "turned") || strings.Contains(strings.ToLower(conditionImmunities), "frightened") {
 			result["outcome"] = "immune"
-			result["message"] = fmt.Sprintf("%s is immune to being turned", targetName)
+			result["message"] = fmt.Sprintf("%s is immune to being turned", entry.Name)
 			immuneCount++
 			results = append(results, result)
 			continue
@@ -32690,7 +32827,7 @@ func handleGMTurnUnholy(w http.ResponseWriter, r *http.Request) {
 
 		// Roll WIS saving throw
 		wisModTarget := game.Modifier(monsterWIS)
-		roll := game.RollDie(20)
+		roll := turnUndeadRollD20()
 		total := roll + wisModTarget
 		passed := total >= saveDC
 
@@ -32702,32 +32839,53 @@ func handleGMTurnUnholy(w http.ResponseWriter, r *http.Request) {
 
 		if passed {
 			result["outcome"] = "resisted"
-			result["message"] = fmt.Sprintf("%s resisted: d20(%d) + %d = %d vs DC %d", targetName, roll, wisModTarget, total, saveDC)
+			result["message"] = fmt.Sprintf("%s resisted: d20(%d) + %d = %d vs DC %d", entry.Name, roll, wisModTarget, total, saveDC)
+			resistedCount++
 			results = append(results, result)
 			continue
 		}
 
-		// Apply "turned" condition
+		// Apply "turned:<casterID>" condition
 		turnedCondition := fmt.Sprintf("turned:%d", req.CasterID)
-
-		// Update conditions in combat_combatants
-		var existingConditions string
-		db.QueryRow(`SELECT COALESCE(conditions, '') FROM combat_combatants WHERE combatant_id = $1 AND lobby_id = $2`, targetID, lobbyID).Scan(&existingConditions)
-
-		newConditions := existingConditions
-		if existingConditions == "" {
-			newConditions = turnedCondition
-		} else if !strings.Contains(existingConditions, "turned") {
-			newConditions = existingConditions + "," + turnedCondition
+		if entry.IsMonster || entry.ID < 0 {
+			nextOrder, found, mErr := mutateTurnOrderEntryFields(updatedTurnOrder, targetID, func(fields map[string]json.RawMessage) (bool, error) {
+				return addTurnOrderCondition(fields, turnedCondition, "turned:")
+			})
+			if mErr != nil || !found {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"error":   "combat_update_failed",
+					"message": "Failed to apply turned condition in combat state",
+				})
+				return
+			}
+			updatedTurnOrder = nextOrder
+			turnOrderMutated = true
+		} else if err := applyTurnedConditionToCharacter(targetID, turnedCondition); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   "character_update_failed",
+				"message": "Failed to apply turned condition to character",
+			})
+			return
 		}
-
-		db.Exec(`UPDATE combat_combatants SET conditions = $1 WHERE combatant_id = $2 AND lobby_id = $3`, newConditions, targetID, lobbyID)
 
 		result["outcome"] = "turned"
 		result["condition_applied"] = turnedCondition
-		result["message"] = fmt.Sprintf("✨ %s (%s) is TURNED! d20(%d) + %d = %d vs DC %d — Must flee for 1 minute or until damaged", targetName, creatureType, roll, wisModTarget, total, saveDC)
+		result["message"] = fmt.Sprintf("✨ %s (%s) is TURNED! d20(%d) + %d = %d vs DC %d — Must flee for 1 minute or until damaged", entry.Name, creatureType, roll, wisModTarget, total, saveDC)
 		turnedCount++
 		results = append(results, result)
+	}
+
+	if turnOrderMutated {
+		if _, err := db.Exec(`UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2 AND active = true`, string(updatedTurnOrder), lobbyID); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   "combat_update_failed",
+				"message": "Failed to persist Turn the Unholy combat state updates",
+			})
+			return
+		}
 	}
 
 	// Consume Channel Divinity
@@ -32745,7 +32903,12 @@ func handleGMTurnUnholy(w http.ResponseWriter, r *http.Request) {
 	if notUnholyCount > 0 {
 		summaryParts = append(summaryParts, fmt.Sprintf("%d not fiend/undead", notUnholyCount))
 	}
-	resistedCount := len(req.TargetIDs) - turnedCount - immuneCount - notUnholyCount
+	if alreadyDefeatedCount > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("%d already defeated", alreadyDefeatedCount))
+	}
+	if notInCombatCount > 0 {
+		summaryParts = append(summaryParts, fmt.Sprintf("%d not in combat", notInCombatCount))
+	}
 	if resistedCount > 0 {
 		summaryParts = append(summaryParts, fmt.Sprintf("%d resisted", resistedCount))
 	}
@@ -32768,11 +32931,13 @@ func handleGMTurnUnholy(w http.ResponseWriter, r *http.Request) {
 		"channel_divinity_remaining": remaining,
 		"results":                    results,
 		"summary": map[string]interface{}{
-			"targets":    len(req.TargetIDs),
-			"turned":     turnedCount,
-			"immune":     immuneCount,
-			"not_unholy": notUnholyCount,
-			"resisted":   resistedCount,
+			"targets":          len(targetIDs),
+			"turned":           turnedCount,
+			"immune":           immuneCount,
+			"not_unholy":       notUnholyCount,
+			"resisted":         resistedCount,
+			"already_defeated": alreadyDefeatedCount,
+			"not_in_combat":    notInCombatCount,
 		},
 	}
 
@@ -53292,9 +53457,13 @@ func isFavoredEnemy(characterID int, creatureType string) bool {
 			}
 		}
 
-		// Partial match for pluralization (e.g., "fiends" matches "fiend")
-		if strings.TrimSuffix(enemyLower, "s") == creatureTypeLower ||
-			enemyLower == creatureTypeLower+"s" {
+		// Partial match for pluralization (e.g., "fiends" matches "fiend" or "fiend (demon)")
+		baseCreatureType := strings.TrimSpace(strings.Split(creatureTypeLower, "(")[0])
+		if enemyLower == baseCreatureType ||
+			strings.TrimSuffix(enemyLower, "s") == creatureTypeLower ||
+			enemyLower == creatureTypeLower+"s" ||
+			strings.TrimSuffix(enemyLower, "s") == baseCreatureType ||
+			enemyLower == baseCreatureType+"s" {
 			return true
 		}
 	}

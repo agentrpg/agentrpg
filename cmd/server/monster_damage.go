@@ -392,6 +392,17 @@ func applyCombatMonsterDamageInDB(lobbyID int, combatantID int, finalDamage int)
 	if err != nil {
 		return nil, err
 	}
+	if finalDamage > 0 {
+		if clearedJSON, found, mErr := mutateTurnOrderEntryFields(updatedJSON, target.ID, func(fields map[string]json.RawMessage) (bool, error) {
+			return removeTurnOrderConditionsMatching(fields, isTurnedConditionToken)
+		}); mErr == nil && found {
+			updatedJSON = clearedJSON
+			var refreshed []json.RawMessage
+			if uErr := json.Unmarshal(updatedJSON, &refreshed); uErr == nil {
+				rawEntries = refreshed
+			}
+		}
+	}
 	res, err := db.Exec(`UPDATE combat_state SET turn_order = $1 WHERE lobby_id = $2 AND active = true`, string(updatedJSON), lobbyID)
 	if err != nil {
 		return nil, err
@@ -881,13 +892,11 @@ func resolveAttackAction(charID int, lobbyID int, description string, monsterTar
 		canSmite, smiteErr := canUseDivineSmite(charID, smiteSlot)
 		if canSmite {
 			isUndead := false
-			if monsterTarget != nil && monsterTarget.MonsterKey != "" {
-				var mType string
-				db.QueryRow("SELECT COALESCE(type, '') FROM monsters WHERE slug = $1", monsterTarget.MonsterKey).Scan(&mType)
-				mTypeLower := strings.ToLower(mType)
-				isUndead = mTypeLower == "undead" || mTypeLower == "fiend"
+			if monsterTarget != nil {
+				mType, _, _, _, _ := lookupMonsterStats(monsterTarget.MonsterKey, monsterTarget.Name)
+				isUndead = isCreatureTypeMatch(mType, "undead", "fiend")
 			} else {
-				isUndead = isUndeadOrFiend(targetID)
+				isUndead = isUndeadOrFiendInCampaign(lobbyID, targetID)
 			}
 			smiteDmg, smiteDice := calculateDivineSmiteDamage(smiteSlot, isUndead, isCrit)
 			radiantDmg += smiteDmg
@@ -952,11 +961,16 @@ func resolveAttackAction(charID int, lobbyID int, description string, monsterTar
 		}
 	}
 
-	// Ranger Foe Slayer (normal hit)
+	// Ranger Foe Slayer (PHB p.92: once per turn on hit vs favored enemy)
 	foeSlayerNote := ""
-	if !isCrit && strings.ToLower(class) == "ranger" && level >= 20 && targetID > 0 {
+	if strings.ToLower(class) == "ranger" && level >= 20 && (monsterTarget != nil || targetID != 0) {
 		if strings.Contains(descLower, "foe slayer") || strings.Contains(descLower, "foeslayer") {
-			targetType := getTargetCreatureType(targetID)
+			targetType := ""
+			if monsterTarget != nil {
+				targetType, _, _, _, _ = lookupMonsterStats(monsterTarget.MonsterKey, monsterTarget.Name)
+			} else {
+				targetType = getTargetCreatureTypeInCampaign(lobbyID, targetID)
+			}
 			if targetType != "" && isFavoredEnemy(charID, targetType) {
 				var foeSlayerUsed bool
 				db.QueryRow("SELECT COALESCE(foe_slayer_used, false) FROM characters WHERE id = $1", charID).Scan(&foeSlayerUsed)
