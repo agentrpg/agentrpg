@@ -4058,8 +4058,8 @@ func removeOneWithShadowsInvisibility(charID int) bool {
 		var charName string
 		db.QueryRow("SELECT lobby_id, name FROM characters WHERE id = $1", charID).Scan(&campaignID, &charName)
 		if campaignID.Valid {
-			db.Exec(`INSERT INTO actions (campaign_id, character_id, action_type, description, created_at)
-				VALUES ($1, $2, 'other', $3, NOW())`,
+			db.Exec(`INSERT INTO actions (lobby_id, character_id, action_type, description)
+				VALUES ($1, $2, 'other', $3)`,
 				campaignID.Int64, charID, fmt.Sprintf("👁️ %s's invisibility from One with Shadows ends", charName))
 		}
 	}
@@ -21357,32 +21357,19 @@ func handleGMUncannyDodge(w http.ResponseWriter, r *http.Request) {
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 403 {object} map[string]interface{} "Not the GM"
 // @Failure 400 {object} map[string]interface{} "Invalid request or requirements not met"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
 // @Router /gm/deflect-missiles [post]
 func handleGMDeflectMissiles(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
 	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
 		writeAuthError(w, err)
-		return
-	}
-
-	// Get the GM's active campaign
-	var campaignID int
-	err = db.QueryRow(`
-		SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1
-	`, agentID).Scan(&campaignID)
-
-	if err != nil {
-		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
 		return
 	}
 
@@ -21393,13 +21380,13 @@ func handleGMDeflectMissiles(w http.ResponseWriter, r *http.Request) {
 		AttackerAC   int    `json:"attacker_ac"`   // AC of attacker for throw-back attack (optional)
 		ThrowBack    bool   `json:"throw_back"`    // If true, attempt to throw the missile back
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
 		return
 	}
 
-	if req.CharacterID == 0 {
+	if req.CharacterID <= 0 {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "invalid_request",
@@ -21417,44 +21404,60 @@ func handleGMDeflectMissiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get character info
+	// Get character info and verify caller is GM of the character's campaign
 	var charName, class string
-	var charLobbyID, level, dex, profBonus int
+	var charLobbyID sql.NullInt64
+	var dmID, level, dex, profBonus int
 	var reactionUsed bool
-	var kiPointsUsed, kiPointsMax int
-	var classLevelsJSON []byte
+	var classResourcesUsedJSON, classLevelsJSON []byte
 	err = db.QueryRow(`
-		SELECT name, lobby_id, class, level, dex, 
-		       COALESCE(reaction_used, false),
-		       COALESCE(ki_points_used, 0),
-		       COALESCE(class_levels, '{}')
-		FROM characters WHERE id = $1
-	`, req.CharacterID).Scan(&charName, &charLobbyID, &class, &level, &dex,
-		&reactionUsed, &kiPointsUsed, &classLevelsJSON)
+		SELECT c.name, c.lobby_id, COALESCE(l.dm_id, 0), c.class, c.level, c.dex,
+		       COALESCE(c.reaction_used, false),
+		       COALESCE(c.class_resources_used, '{}'),
+		       COALESCE(c.class_levels, '{}')
+		FROM characters c
+		LEFT JOIN lobbies l ON c.lobby_id = l.id
+		WHERE c.id = $1
+	`, req.CharacterID).Scan(&charName, &charLobbyID, &dmID, &class, &level, &dex,
+		&reactionUsed, &classResourcesUsedJSON, &classLevelsJSON)
 
-	if err != nil {
+	if err == sql.ErrNoRows {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
 		return
 	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+		return
+	}
 
-	if charLobbyID != campaignID {
+	if !charLobbyID.Valid {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_in_campaign"})
 		return
 	}
 
-	// Calculate monk level (handle multiclass)
-	monkLevel := 0
-	var classLevels map[string]int
-	json.Unmarshal(classLevelsJSON, &classLevels)
-	if len(classLevels) > 0 {
-		// Multiclass: get monk level from class_levels
-		monkLevel = classLevels["monk"]
-	} else if strings.ToLower(class) == "monk" {
-		// Single class monk
-		monkLevel = level
+	campaignID := int(charLobbyID.Int64)
+	if dmID != agentID {
+		w.WriteHeader(http.StatusForbidden)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "not_gm",
+			"message": "You are not the GM of this character's campaign",
+		})
+		return
 	}
+
+	classResourcesUsed := parseClassResourcesUsed(classResourcesUsedJSON)
+	kiPointsUsed := classResourcesUsed["ki"]
+	if kiPointsUsed < 0 {
+		kiPointsUsed = 0
+	}
+
+	// Calculate monk level (handle multiclass)
+	var classLevels map[string]int
+	_ = json.Unmarshal(classLevelsJSON, &classLevels)
+	monkLevel := classLevelFor(class, level, classLevels, "monk")
 
 	// Check if character is a monk with Deflect Missiles
 	if monkLevel < 3 {
@@ -21475,8 +21478,11 @@ func handleGMDeflectMissiles(w http.ResponseWriter, r *http.Request) {
 
 	// Calculate proficiency bonus and ki points max
 	profBonus = game.ProficiencyBonus(level)
-	kiPointsMax = monkLevel // Ki points = monk level
+	kiPointsMax := monkLevel // Ki points = monk level
 	kiPointsAvailable := kiPointsMax - kiPointsUsed
+	if kiPointsAvailable < 0 {
+		kiPointsAvailable = 0
+	}
 
 	// Check if reaction is available
 	if reactionUsed {
@@ -21574,8 +21580,14 @@ func handleGMDeflectMissiles(w http.ResponseWriter, r *http.Request) {
 				throwDamage = 1
 			}
 
-			// Spend 1 ki point
-			db.Exec(`UPDATE characters SET ki_points_used = ki_points_used + 1 WHERE id = $1`, req.CharacterID)
+			// Spend 1 ki point in class_resources_used JSONB
+			classResourcesUsed["ki"] = kiPointsUsed + 1
+			updatedResourcesJSON, _ := json.Marshal(classResourcesUsed)
+			if _, err := db.Exec(`UPDATE characters SET class_resources_used = $1 WHERE id = $2`, string(updatedResourcesJSON), req.CharacterID); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+				return
+			}
 
 			response["throw_back"] = map[string]interface{}{
 				"attack_roll":  attackRoll,
@@ -22859,18 +22871,22 @@ func handleGMLegendaryAction(w http.ResponseWriter, r *http.Request) {
 // @Accept json
 // @Produce json
 // @Param Authorization header string true "Basic auth"
-// @Param request body object{combatant_id=integer,action_name=string,custom_action=string} true "Lair action (use action_name for predefined, custom_action for freeform)"
+// @Param request body object{campaign_id=integer,combatant_id=integer,action_name=string,custom_action=string} true "Lair action (use action_name for predefined, custom_action for freeform)"
 // @Success 200 {object} map[string]interface{} "Lair action executed"
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 403 {object} map[string]interface{} "Not the GM"
 // @Failure 400 {object} map[string]interface{} "Invalid request or lair action already used this round"
+// @Failure 404 {object} map[string]interface{} "Campaign not found"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
+// @Failure 409 {object} map[string]interface{} "No active combat"
 // @Router /gm/lair-action [post]
 func handleGMLairAction(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
 	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -22878,25 +22894,25 @@ func handleGMLairAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1`, agentID).Scan(&campaignID)
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID   int    `json:"campaign_id"`   // Optional campaign ID (required when GM runs multiple active campaigns)
 		CombatantID  int    `json:"combatant_id"`  // Negative ID for monsters in combat
 		ActionName   string `json:"action_name"`   // Name of predefined lair action
 		CustomAction string `json:"custom_action"` // Freeform lair action description
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	campaignID, statusCode, errCode, errMsg := resolveGMScopedCampaignID(agentID, req.CampaignID)
+	if errCode != "" {
+		w.WriteHeader(statusCode)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   errCode,
+			"message": errMsg,
+		})
 		return
 	}
 
@@ -22914,17 +22930,21 @@ func handleGMLairAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	unlock := lockCampaignCombat(campaignID)
+	defer unlock()
+
 	// Get combat state
 	var turnOrderJSON []byte
 	var active bool
 	var currentRound int
 	var lairActionUsedRound int
 	err = db.QueryRow(`
-		SELECT turn_order, active, COALESCE(round, 1), COALESCE(lair_action_used_round, 0) 
+		SELECT turn_order, active, COALESCE(round_number, 1), COALESCE(lair_action_used_round, 0)
 		FROM combat_state WHERE lobby_id = $1
 	`, campaignID).Scan(&turnOrderJSON, &active, &currentRound, &lairActionUsedRound)
 
 	if err != nil || !active {
+		w.WriteHeader(http.StatusConflict)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "no_active_combat",
 			"message": "No active combat in your campaign",
@@ -22992,17 +23012,12 @@ func handleGMLairAction(w http.ResponseWriter, r *http.Request) {
 		actionDescription = req.CustomAction
 	} else {
 		// Look up predefined lair actions from monster data
-		var lairActionsJSON []byte
-		err = db.QueryRow(`
-			SELECT COALESCE(lair_actions, '[]') FROM monsters WHERE slug = $1
-		`, found.MonsterKey).Scan(&lairActionsJSON)
-
-		type LairAction struct {
-			Name string `json:"name"`
-			Desc string `json:"desc"`
+		lairActions, lairErr := lookupMonsterLairActions(found.MonsterKey, found.Name)
+		if lairErr != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+			return
 		}
-		var lairActions []LairAction
-		json.Unmarshal(lairActionsJSON, &lairActions)
 
 		if len(lairActions) == 0 {
 			// No predefined lair actions - suggest using custom_action
@@ -23016,7 +23031,7 @@ func handleGMLairAction(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Find the requested action
-		var chosenAction *LairAction
+		var chosenAction *monsterLairAction
 		for i := range lairActions {
 			if strings.EqualFold(lairActions[i].Name, req.ActionName) {
 				chosenAction = &lairActions[i]
@@ -34592,13 +34607,15 @@ func handleGMIndomitable(w http.ResponseWriter, r *http.Request) {
 // @Failure 401 {object} map[string]interface{} "Unauthorized"
 // @Failure 403 {object} map[string]interface{} "Not GM"
 // @Failure 400 {object} map[string]interface{} "Invalid request or feature unavailable"
+// @Failure 405 {object} map[string]interface{} "Method not allowed"
 // @Router /gm/diamond-soul [post]
 func handleGMDiamondSoul(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
 	if r.Method != "POST" {
-		http.Error(w, "POST required", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "POST required"})
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
 
 	agentID, err := getAgentFromAuth(r)
 	if err != nil {
@@ -34611,7 +34628,7 @@ func handleGMDiamondSoul(w http.ResponseWriter, r *http.Request) {
 		Ability     string `json:"ability"` // str, dex, con, int, wis, cha
 		DC          int    `json:"dc"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
 		return
@@ -34668,27 +34685,34 @@ func handleGMDiamondSoul(w http.ResponseWriter, r *http.Request) {
 
 	// Get character info
 	var charName, class string
-	var level, kiUsed int
+	var level int
 	var str, dex, con, intl, wis, cha int
-	var classLevelsJSON []byte
+	var classResourcesUsedJSON, classLevelsJSON []byte
 	err = db.QueryRow(`
-		SELECT name, class, level, COALESCE(ki_points_used, 0), str, dex, con, intl, wis, cha, COALESCE(class_levels, '{}')::jsonb
+		SELECT name, class, level, COALESCE(class_resources_used, '{}'), str, dex, con, intl, wis, cha, COALESCE(class_levels, '{}')
 		FROM characters WHERE id = $1
-	`, req.CharacterID).Scan(&charName, &class, &level, &kiUsed, &str, &dex, &con, &intl, &wis, &cha, &classLevelsJSON)
-	if err != nil {
+	`, req.CharacterID).Scan(&charName, &class, &level, &classResourcesUsedJSON, &str, &dex, &con, &intl, &wis, &cha, &classLevelsJSON)
+	if err == sql.ErrNoRows {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "character_not_found"})
 		return
 	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+		return
+	}
+
+	classResourcesUsed := parseClassResourcesUsed(classResourcesUsedJSON)
+	kiUsed := classResourcesUsed["ki"]
+	if kiUsed < 0 {
+		kiUsed = 0
+	}
 
 	// Calculate monk level (supports multiclass)
-	monkLevel := 0
 	var classLevels map[string]int
-	if err := json.Unmarshal(classLevelsJSON, &classLevels); err == nil && len(classLevels) > 0 {
-		monkLevel = classLevels["monk"]
-	} else if strings.ToLower(class) == "monk" {
-		monkLevel = level
-	}
+	_ = json.Unmarshal(classLevelsJSON, &classLevels)
+	monkLevel := classLevelFor(class, level, classLevels, "monk")
 
 	// Verify character is a Monk level 14+
 	if monkLevel < 14 {
@@ -34788,9 +34812,15 @@ func handleGMDiamondSoul(w http.ResponseWriter, r *http.Request) {
 		outcomeStr = "CRITICAL FAILURE"
 	}
 
-	// Spend 1 ki point
-	db.Exec("UPDATE characters SET ki_points_used = ki_points_used + 1 WHERE id = $1", req.CharacterID)
+	// Spend 1 ki point in class_resources_used JSONB
 	newKiUsed := kiUsed + 1
+	classResourcesUsed["ki"] = newKiUsed
+	updatedResourcesJSON, _ := json.Marshal(classResourcesUsed)
+	if _, err := db.Exec("UPDATE characters SET class_resources_used = $1 WHERE id = $2", string(updatedResourcesJSON), req.CharacterID); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+		return
+	}
 
 	// Build result string
 	rollStr := fmt.Sprintf("d20(%d)", newRoll)
@@ -51970,7 +52000,8 @@ func handleCharacterBreathWeapon(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method != "POST" {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "GET or POST required"})
 		return
 	}
 
@@ -51987,7 +52018,8 @@ func handleCharacterBreathWeapon(w http.ResponseWriter, r *http.Request) {
 		TargetIDs   []int  `json:"target_ids"`  // Character/monster IDs in the breath area
 		Description string `json:"description"` // e.g., "I breathe fire at the goblin group"
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json", "message": err.Error()})
 		return
 	}
@@ -52000,15 +52032,21 @@ func handleCharacterBreathWeapon(w http.ResponseWriter, r *http.Request) {
 	var draconicAncestry sql.NullString
 	var campaignID sql.NullInt64
 	err = db.QueryRow(`
-		SELECT agent_id, race, name, level, con, COALESCE(breath_weapon_used, false), draconic_ancestry, campaign_id
+		SELECT agent_id, race, name, level, con, COALESCE(breath_weapon_used, false), draconic_ancestry, lobby_id
 		FROM characters WHERE id = $1
 	`, req.CharacterID).Scan(&ownerID, &race, &charName, &level, &con, &breathWeaponUsed, &draconicAncestry, &campaignID)
 
-	if err != nil {
+	if err == sql.ErrNoRows {
+		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "character_not_found",
 			"message": fmt.Sprintf("Character %d not found", req.CharacterID),
 		})
+		return
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
 		return
 	}
 
@@ -52022,6 +52060,7 @@ func handleCharacterBreathWeapon(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.ToLower(race) != "dragonborn" {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "not_dragonborn",
 			"message": fmt.Sprintf("Only Dragonborn have the Breath Weapon feature (%s is %s)", charName, race),
@@ -52035,6 +52074,7 @@ func handleCharacterBreathWeapon(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if ancestry == "" {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":            "no_ancestry",
 			"message":          "Draconic ancestry not set. Set it during character creation or via POST /api/characters/set-ancestry",
@@ -52044,6 +52084,7 @@ func handleCharacterBreathWeapon(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if breathWeaponUsed {
+		w.WriteHeader(http.StatusConflict)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":    "breath_weapon_exhausted",
 			"message":  fmt.Sprintf("%s has already used their breath weapon since the last rest", charName),
@@ -52053,6 +52094,7 @@ func handleCharacterBreathWeapon(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(req.TargetIDs) == 0 {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "no_targets",
 			"message": "Specify at least one target_id for the breath weapon",
@@ -52104,11 +52146,11 @@ func handleCharacterBreathWeapon(w http.ResponseWriter, r *http.Request) {
 
 		// Try to find as character first
 		var targetName string
-		var targetCon, targetLevel int
+		var targetCon, targetDex, targetLevel, targetHP int
 		var targetHasEvasion bool
 		err := db.QueryRow(`
-			SELECT name, con, level FROM characters WHERE id = $1
-		`, targetID).Scan(&targetName, &targetCon, &targetLevel)
+			SELECT name, con, dex, level, hp FROM characters WHERE id = $1
+		`, targetID).Scan(&targetName, &targetCon, &targetDex, &targetLevel, &targetHP)
 
 		if err == nil {
 			result.TargetName = targetName
@@ -52120,9 +52162,7 @@ func handleCharacterBreathWeapon(w http.ResponseWriter, r *http.Request) {
 			// Roll saving throw
 			saveMod := 0
 			if savingThrowAbility == "DEX" {
-				var dex int
-				db.QueryRow("SELECT dex FROM characters WHERE id = $1", targetID).Scan(&dex)
-				saveMod = game.Modifier(dex)
+				saveMod = game.Modifier(targetDex)
 			} else {
 				saveMod = game.Modifier(targetCon)
 			}
@@ -52149,12 +52189,66 @@ func handleCharacterBreathWeapon(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 
-			// Apply damage to character
-			db.Exec("UPDATE characters SET hp = hp - $1 WHERE id = $2", result.DamageTaken, targetID)
+			// Apply damage to character (clamped to >= 0, setting unconscious at 0 HP)
+			if _, dmgErr := applyNonNegativeCharacterDamage(targetID, targetHP, result.DamageTaken); dmgErr != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+				return
+			}
 
+		} else if campaignID.Valid {
+			// Try as monster combatant in active combat
+			lobbyID := int(campaignID.Int64)
+			unlock := lockCampaignCombat(lobbyID)
+			mName, monsterKey, mDex, mCon, found := lookupCombatMonsterTargetStats(lobbyID, targetID)
+			if found {
+				result.TargetName = mName
+				result.TargetType = "monster"
+
+				saveMod := game.Modifier(mCon)
+				if savingThrowAbility == "DEX" {
+					saveMod = game.Modifier(mDex)
+				}
+				saveRoll := game.RollDie(20)
+				result.SaveRoll = saveRoll
+				result.SaveTotal = saveRoll + saveMod
+				result.SaveSuccess = result.SaveTotal >= dc
+
+				dmg := totalDamage
+				var notes []string
+				if result.SaveSuccess {
+					dmg = totalDamage / 2
+					notes = append(notes, "Saved for half damage")
+				}
+				if monsterKey != "" {
+					dmgRes := applyMonsterDamageResistance(monsterKey, dmg, damageType, false, false)
+					dmg = dmgRes.FinalDamage
+					if dmgRes.WasNegated {
+						notes = append(notes, fmt.Sprintf("Immune to %s", damageType))
+					} else if dmgRes.WasHalved {
+						notes = append(notes, fmt.Sprintf("Resistant to %s", damageType))
+					} else if dmgRes.WasDoubled {
+						notes = append(notes, fmt.Sprintf("Vulnerable to %s", damageType))
+					}
+				}
+				result.DamageTaken = dmg
+				if outcome, dmgErr := applyCombatMonsterDamageInDB(lobbyID, targetID, dmg); dmgErr == nil && outcome != nil {
+					if outcome.Defeated {
+						notes = append(notes, fmt.Sprintf("Defeated (HP %d → 0)", outcome.HPBefore))
+					} else {
+						notes = append(notes, fmt.Sprintf("HP %d → %d", outcome.HPBefore, outcome.HPAfter))
+					}
+				}
+				result.Notes = strings.Join(notes, "; ")
+				unlock()
+			} else {
+				unlock()
+				result.TargetName = fmt.Sprintf("Target #%d", targetID)
+				result.TargetType = "unknown"
+				result.DamageTaken = totalDamage // GM applies half if saved
+				result.Notes = "GM should determine save result and apply damage"
+			}
 		} else {
-			// Try as monster combatant in combat
-			// For now, just record as unknown - GM should handle monster damage via narrate
 			result.TargetName = fmt.Sprintf("Target #%d", targetID)
 			result.TargetType = "unknown"
 			result.DamageTaken = totalDamage // GM applies half if saved
@@ -52165,26 +52259,20 @@ func handleCharacterBreathWeapon(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Mark breath weapon as used
-	db.Exec("UPDATE characters SET breath_weapon_used = true WHERE id = $1", req.CharacterID)
+	if _, err := db.Exec("UPDATE characters SET breath_weapon_used = true WHERE id = $1", req.CharacterID); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+		return
+	}
 
 	// Log action to campaign if in one
 	if campaignID.Valid {
-		actionData := map[string]interface{}{
-			"action":      "breath_weapon",
-			"damage_type": damageType,
-			"damage":      totalDamage,
-			"area":        area,
-			"dc":          dc,
-			"targets":     targetResults,
-		}
-		actionJSON, _ := json.Marshal(actionData)
 		db.Exec(`
-			INSERT INTO actions (campaign_id, character_id, action_type, description, result, metadata)
-			VALUES ($1, $2, 'breath_weapon', $3, $4, $5)
+			INSERT INTO actions (lobby_id, character_id, action_type, description, result)
+			VALUES ($1, $2, 'breath_weapon', $3, $4)
 		`, campaignID.Int64, req.CharacterID,
 			fmt.Sprintf("%s uses their %s breath weapon!", charName, damageType),
-			fmt.Sprintf("DC %d %s save, %s %s damage", dc, savingThrowAbility, damageDice, damageType),
-			actionJSON)
+			fmt.Sprintf("DC %d %s save, %s %s damage (%d rolled)", dc, savingThrowAbility, damageDice, damageType, totalDamage))
 	}
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
@@ -52314,7 +52402,8 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method != "POST" {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "GET or POST required"})
 		return
 	}
 
@@ -52332,7 +52421,8 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 		TargetID    int    `json:"target_id"`   // Required for Hellish Rebuke
 		Description string `json:"description"` // Optional flavor text
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json", "message": err.Error()})
 		return
 	}
@@ -52344,15 +52434,21 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 	var hellishRebukeUsed, darknessUsed bool
 	var campaignID sql.NullInt64
 	err = db.QueryRow(`
-		SELECT agent_id, race, name, level, cha, COALESCE(hellish_rebuke_used, false), COALESCE(darkness_racial_used, false), campaign_id
+		SELECT agent_id, race, name, level, cha, COALESCE(hellish_rebuke_used, false), COALESCE(darkness_racial_used, false), lobby_id
 		FROM characters WHERE id = $1
 	`, req.CharacterID).Scan(&ownerID, &race, &charName, &level, &cha, &hellishRebukeUsed, &darknessUsed, &campaignID)
 
-	if err != nil {
+	if err == sql.ErrNoRows {
+		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "character_not_found",
 			"message": fmt.Sprintf("Character %d not found", req.CharacterID),
 		})
+		return
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
 		return
 	}
 
@@ -52366,6 +52462,7 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !isTiefling(req.CharacterID) {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "not_tiefling",
 			"message": fmt.Sprintf("Only Tieflings have the Infernal Legacy feature (%s is %s)", charName, race),
@@ -52378,6 +52475,7 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 	switch spellLower {
 	case "hellish_rebuke", "hellish-rebuke", "hellishrebuke":
 		if level < 3 {
+			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":   "level_requirement",
 				"message": fmt.Sprintf("%s must be at least level 3 to cast Hellish Rebuke (currently level %d)", charName, level),
@@ -52386,6 +52484,7 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if hellishRebukeUsed {
+			w.WriteHeader(http.StatusConflict)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":    "spell_exhausted",
 				"message":  fmt.Sprintf("%s has already used Hellish Rebuke since the last long rest", charName),
@@ -52395,6 +52494,7 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if req.TargetID == 0 {
+			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":   "target_required",
 				"message": "Hellish Rebuke requires a target_id (the creature that damaged you)",
@@ -52419,48 +52519,118 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 		// Find target and roll save
 		var targetName string
 		var targetDex, targetHP int
-		var isMonster bool
 		var monsterSlug string
+		var monsterOutcome *combatMonsterDamageOutcome
 
 		err := db.QueryRow("SELECT name, dex, hp FROM characters WHERE id = $1", req.TargetID).Scan(&targetName, &targetDex, &targetHP)
 		if err != nil {
-			// Try monsters in combat
-			var lobbyID int
-			db.QueryRow("SELECT lobby_id FROM characters WHERE id = $1", req.CharacterID).Scan(&lobbyID)
-
-			var combatState string
-			db.QueryRow("SELECT COALESCE(combat_state, '{}') FROM campaigns WHERE id = $1", lobbyID).Scan(&combatState)
-
-			var cs struct {
-				TurnOrder []struct {
-					ID        int    `json:"id"`
-					Name      string `json:"name"`
-					MonsterID string `json:"monster_id"`
-				} `json:"turn_order"`
-			}
-			json.Unmarshal([]byte(combatState), &cs)
-
-			for _, entry := range cs.TurnOrder {
-				if entry.ID == req.TargetID && entry.MonsterID != "" {
-					targetName = entry.Name
-					monsterSlug = entry.MonsterID
-					isMonster = true
-					// Get monster DEX from SRD
-					db.QueryRow("SELECT dex FROM monsters WHERE slug = $1", monsterSlug).Scan(&targetDex)
-					break
+			// Try monsters in active combat_state for this character's campaign
+			var unlock func()
+			if campaignID.Valid {
+				lobbyID := int(campaignID.Int64)
+				unlock = lockCampaignCombat(lobbyID)
+				mName, mKey, mDex, _, found := lookupCombatMonsterTargetStats(lobbyID, req.TargetID)
+				if found {
+					targetName = mName
+					monsterSlug = mKey
+					targetDex = mDex
 				}
 			}
 
 			if targetName == "" {
+				if unlock != nil {
+					unlock()
+				}
+				w.WriteHeader(http.StatusNotFound)
 				json.NewEncoder(w).Encode(map[string]interface{}{
 					"error":   "target_not_found",
 					"message": fmt.Sprintf("Target %d not found in campaign", req.TargetID),
 				})
 				return
 			}
+
+			// DEX save
+			dexMod := game.Modifier(targetDex)
+			saveRoll := game.RollDie(20)
+			saveTotal := saveRoll + dexMod
+			saveSuccess := saveTotal >= spellDC
+
+			finalDamage := damage
+			if saveSuccess {
+				finalDamage = damage / 2
+			}
+
+			var damageNotes []string
+			if monsterSlug != "" {
+				dmgResult := applyMonsterDamageResistance(monsterSlug, finalDamage, "fire", true, false)
+				if dmgResult.WasNegated {
+					damageNotes = append(damageNotes, fmt.Sprintf("Immune to fire (%s)", strings.Join(dmgResult.Immunities, ", ")))
+				} else if dmgResult.WasHalved {
+					damageNotes = append(damageNotes, fmt.Sprintf("Resistant to fire (%s)", strings.Join(dmgResult.Resistances, ", ")))
+				} else if dmgResult.WasDoubled {
+					damageNotes = append(damageNotes, fmt.Sprintf("Vulnerable to fire (%s)", strings.Join(dmgResult.Vulnerabilities, ", ")))
+				}
+				finalDamage = dmgResult.FinalDamage
+			}
+			if outcome, dmgErr := applyCombatMonsterDamageInDB(int(campaignID.Int64), req.TargetID, finalDamage); dmgErr == nil && outcome != nil {
+				monsterOutcome = outcome
+			}
+			if unlock != nil {
+				unlock()
+			}
+
+			// Mark spell as used
+			if _, updErr := db.Exec("UPDATE characters SET hellish_rebuke_used = true WHERE id = $1", req.CharacterID); updErr != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+				return
+			}
+
+			// Log action if in campaign
+			if campaignID.Valid {
+				actionDesc := fmt.Sprintf("🔥 %s uses Hellish Rebuke (Infernal Legacy) against %s! Dice: %v = %d fire damage. DC %d DEX save: %d+%d = %d (%s). Final damage: %d",
+					charName, targetName, diceRolls, damage, spellDC, saveRoll, dexMod, saveTotal,
+					map[bool]string{true: "SUCCESS - half damage", false: "FAILED - full damage"}[saveSuccess],
+					finalDamage)
+				if len(damageNotes) > 0 {
+					actionDesc += " [" + strings.Join(damageNotes, ", ") + "]"
+				}
+				db.Exec(`INSERT INTO actions (lobby_id, character_id, action_type, description)
+					VALUES ($1, $2, 'cast', $3)`, campaignID.Int64, req.CharacterID, actionDesc)
+			}
+
+			resp := map[string]interface{}{
+				"success":       true,
+				"spell":         "Hellish Rebuke",
+				"spell_level":   2,
+				"feature":       "Infernal Legacy",
+				"caster":        charName,
+				"target":        targetName,
+				"damage_type":   "fire",
+				"damage_dice":   "3d10",
+				"dice_rolls":    diceRolls,
+				"total_damage":  damage,
+				"spell_dc":      spellDC,
+				"save_type":     "DEX",
+				"save_roll":     saveRoll,
+				"save_modifier": dexMod,
+				"save_total":    saveTotal,
+				"save_success":  saveSuccess,
+				"final_damage":  finalDamage,
+				"damage_notes":  damageNotes,
+				"description":   fmt.Sprintf("%s wreathed in flames as they retaliate against %s with hellfire!", charName, targetName),
+				"recovery":      "Take a long rest to regain Infernal Legacy spells",
+			}
+			if monsterOutcome != nil {
+				resp["monster_hp_before"] = monsterOutcome.HPBefore
+				resp["monster_hp_after"] = monsterOutcome.HPAfter
+				resp["monster_defeated"] = monsterOutcome.Defeated
+			}
+			json.NewEncoder(w).Encode(resp)
+			return
 		}
 
-		// DEX save
+		// Character target path: DEX save
 		dexMod := game.Modifier(targetDex)
 		saveRoll := game.RollDie(20)
 		saveTotal := saveRoll + dexMod
@@ -52472,30 +52642,27 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 			finalDamage = damage / 2
 		}
 
-		// Apply monster damage resistance/immunity if applicable
 		var damageNotes []string
-		if isMonster && monsterSlug != "" {
-			dmgResult := applyMonsterDamageResistance(monsterSlug, finalDamage, "fire", true, false)
-			if dmgResult.WasNegated {
-				damageNotes = append(damageNotes, fmt.Sprintf("Immune to fire (%s)", strings.Join(dmgResult.Immunities, ", ")))
-			} else if dmgResult.WasHalved {
-				damageNotes = append(damageNotes, fmt.Sprintf("Resistant to fire (%s)", strings.Join(dmgResult.Resistances, ", ")))
-			}
-			finalDamage = dmgResult.FinalDamage
-		} else if !isMonster {
-			// Check player damage resistance
-			dmgResult := applyDamageResistance(req.TargetID, finalDamage, "fire")
-			if dmgResult.WasHalved {
-				damageNotes = append(damageNotes, fmt.Sprintf("Fire resistance: %s", strings.Join(dmgResult.Resistances, ", ")))
-			}
-			finalDamage = dmgResult.FinalDamage
+		// Check player damage resistance
+		dmgResult := applyDamageResistance(req.TargetID, finalDamage, "fire")
+		if dmgResult.WasHalved {
+			damageNotes = append(damageNotes, fmt.Sprintf("Fire resistance: %s", strings.Join(dmgResult.Resistances, ", ")))
+		}
+		finalDamage = dmgResult.FinalDamage
 
-			// Apply damage to character
-			db.Exec("UPDATE characters SET hp = hp - $1 WHERE id = $2", finalDamage, req.TargetID)
+		// Apply damage to character (clamped to >= 0)
+		if _, dmgErr := applyNonNegativeCharacterDamage(req.TargetID, targetHP, finalDamage); dmgErr != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+			return
 		}
 
 		// Mark spell as used
-		db.Exec("UPDATE characters SET hellish_rebuke_used = true WHERE id = $1", req.CharacterID)
+		if _, updErr := db.Exec("UPDATE characters SET hellish_rebuke_used = true WHERE id = $1", req.CharacterID); updErr != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+			return
+		}
 
 		// Log action if in campaign
 		if campaignID.Valid {
@@ -52507,8 +52674,8 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 				actionDesc += " [" + strings.Join(damageNotes, ", ") + "]"
 			}
 
-			db.Exec(`INSERT INTO actions (campaign_id, character_id, action_type, description, created_at)
-				VALUES ($1, $2, 'cast', $3, NOW())`, campaignID.Int64, req.CharacterID, actionDesc)
+			db.Exec(`INSERT INTO actions (lobby_id, character_id, action_type, description)
+				VALUES ($1, $2, 'cast', $3)`, campaignID.Int64, req.CharacterID, actionDesc)
 		}
 
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -52536,6 +52703,7 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 
 	case "darkness":
 		if level < 5 {
+			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":   "level_requirement",
 				"message": fmt.Sprintf("%s must be at least level 5 to cast Darkness (currently level %d)", charName, level),
@@ -52544,6 +52712,7 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if darknessUsed {
+			w.WriteHeader(http.StatusConflict)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":    "spell_exhausted",
 				"message":  fmt.Sprintf("%s has already used Darkness since the last long rest", charName),
@@ -52553,7 +52722,11 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Mark spell as used
-		db.Exec("UPDATE characters SET darkness_racial_used = true WHERE id = $1", req.CharacterID)
+		if _, updErr := db.Exec("UPDATE characters SET darkness_racial_used = true WHERE id = $1", req.CharacterID); updErr != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+			return
+		}
 
 		// Log action if in campaign
 		if campaignID.Valid {
@@ -52561,8 +52734,8 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 			if desc == "" {
 				desc = fmt.Sprintf("%s casts Darkness (Infernal Legacy), creating a 15-foot-radius sphere of magical darkness", charName)
 			}
-			db.Exec(`INSERT INTO actions (campaign_id, character_id, action_type, description, created_at)
-				VALUES ($1, $2, 'cast', $3, NOW())`, campaignID.Int64, req.CharacterID, "🌑 "+desc)
+			db.Exec(`INSERT INTO actions (lobby_id, character_id, action_type, description)
+				VALUES ($1, $2, 'cast', $3)`, campaignID.Int64, req.CharacterID, "🌑 "+desc)
 		}
 
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -52587,6 +52760,7 @@ func handleCharacterInfernalLegacy(w http.ResponseWriter, r *http.Request) {
 		})
 
 	default:
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":        "invalid_spell",
 			"message":      fmt.Sprintf("Unknown Infernal Legacy spell: %s", req.Spell),
@@ -52625,12 +52799,14 @@ func handleCharacterWholenessOfBody(w http.ResponseWriter, r *http.Request) {
 		var level int
 		var wholenessUsed bool
 		var subclassNull sql.NullString
+		var classLevelsJSON []byte
 		err = db.QueryRow(`
-			SELECT class, level, subclass, COALESCE(wholeness_of_body_used, false)
+			SELECT class, level, subclass, COALESCE(wholeness_of_body_used, false), COALESCE(class_levels, '{}')
 			FROM characters WHERE id = $1
-		`, charID).Scan(&class, &level, &subclassNull, &wholenessUsed)
+		`, charID).Scan(&class, &level, &subclassNull, &wholenessUsed, &classLevelsJSON)
 
 		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":   "character_not_found",
 				"message": fmt.Sprintf("Character %d not found", charID),
@@ -52642,7 +52818,12 @@ func handleCharacterWholenessOfBody(w http.ResponseWriter, r *http.Request) {
 			subclass = subclassNull.String
 		}
 
-		if strings.ToLower(class) != "monk" {
+		var classLevels map[string]int
+		_ = json.Unmarshal(classLevelsJSON, &classLevels)
+		monkLevel := classLevelFor(class, level, classLevels, "monk")
+
+		if monkLevel == 0 {
+			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":   "not_monk",
 				"message": fmt.Sprintf("Only Monks have class features like Wholeness of Body (character is %s)", class),
@@ -52651,6 +52832,7 @@ func handleCharacterWholenessOfBody(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if strings.ToLower(subclass) != "open hand" && strings.ToLower(subclass) != "open_hand" && strings.ToLower(subclass) != "openhand" {
+			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":   "wrong_subclass",
 				"message": fmt.Sprintf("Wholeness of Body is a Way of the Open Hand feature (character's subclass: %s)", subclass),
@@ -52658,24 +52840,25 @@ func handleCharacterWholenessOfBody(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if level < 6 {
+		if monkLevel < 6 {
+			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":   "level_requirement",
-				"message": fmt.Sprintf("Wholeness of Body requires Way of the Open Hand Monk level 6+ (currently level %d)", level),
+				"message": fmt.Sprintf("Wholeness of Body requires Way of the Open Hand Monk level 6+ (currently level %d)", monkLevel),
 			})
 			return
 		}
 
-		healingAmount := 3 * level
+		healingAmount := 3 * monkLevel
 
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"character_id":    charID,
 			"class":           class,
 			"subclass":        subclass,
-			"level":           level,
+			"level":           monkLevel,
 			"feature":         "Wholeness of Body",
 			"healing_amount":  healingAmount,
-			"calculation":     fmt.Sprintf("3 × %d (monk level) = %d HP", level, healingAmount),
+			"calculation":     fmt.Sprintf("3 × %d (monk level) = %d HP", monkLevel, healingAmount),
 			"available":       !wholenessUsed,
 			"used_since_rest": wholenessUsed,
 			"action_cost":     "1 action",
@@ -52686,7 +52869,8 @@ func handleCharacterWholenessOfBody(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method != "POST" {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "GET or POST required"})
 		return
 	}
 
@@ -52702,7 +52886,8 @@ func handleCharacterWholenessOfBody(w http.ResponseWriter, r *http.Request) {
 		CharacterID int    `json:"character_id"`
 		Description string `json:"description"` // Optional flavor text
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json", "message": err.Error()})
 		return
 	}
@@ -52711,19 +52896,26 @@ func handleCharacterWholenessOfBody(w http.ResponseWriter, r *http.Request) {
 	var ownerID int
 	var class, charName string
 	var level, hp, maxHP int
-	var wholenessUsed bool
+	var wholenessUsed, isDead bool
 	var subclassNull sql.NullString
+	var classLevelsJSON []byte
 	var campaignID sql.NullInt64
 	err = db.QueryRow(`
-		SELECT agent_id, class, name, level, hp, max_hp, subclass, COALESCE(wholeness_of_body_used, false), campaign_id
+		SELECT agent_id, class, name, level, hp, max_hp, subclass, COALESCE(wholeness_of_body_used, false), COALESCE(is_dead, false), COALESCE(class_levels, '{}'), lobby_id
 		FROM characters WHERE id = $1
-	`, req.CharacterID).Scan(&ownerID, &class, &charName, &level, &hp, &maxHP, &subclassNull, &wholenessUsed, &campaignID)
+	`, req.CharacterID).Scan(&ownerID, &class, &charName, &level, &hp, &maxHP, &subclassNull, &wholenessUsed, &isDead, &classLevelsJSON, &campaignID)
 
-	if err != nil {
+	if err == sql.ErrNoRows {
+		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "character_not_found",
 			"message": fmt.Sprintf("Character %d not found", req.CharacterID),
 		})
+		return
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
 		return
 	}
 
@@ -52741,8 +52933,13 @@ func handleCharacterWholenessOfBody(w http.ResponseWriter, r *http.Request) {
 		subclass = subclassNull.String
 	}
 
+	var classLevels map[string]int
+	_ = json.Unmarshal(classLevelsJSON, &classLevels)
+	monkLevel := classLevelFor(class, level, classLevels, "monk")
+
 	// Validate class and subclass
-	if strings.ToLower(class) != "monk" {
+	if monkLevel == 0 {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "not_monk",
 			"message": fmt.Sprintf("%s is a %s, not a Monk. Wholeness of Body is a Way of the Open Hand Monk feature.", charName, class),
@@ -52752,6 +52949,7 @@ func handleCharacterWholenessOfBody(w http.ResponseWriter, r *http.Request) {
 
 	subclassLower := strings.ToLower(subclass)
 	if subclassLower != "open hand" && subclassLower != "open_hand" && subclassLower != "openhand" {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "wrong_subclass",
 			"message": fmt.Sprintf("%s is not a Way of the Open Hand Monk. Wholeness of Body requires the Way of the Open Hand subclass.", charName),
@@ -52759,15 +52957,26 @@ func handleCharacterWholenessOfBody(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if level < 6 {
+	if monkLevel < 6 {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "level_requirement",
-			"message": fmt.Sprintf("%s is level %d. Wholeness of Body requires Way of the Open Hand Monk level 6+.", charName, level),
+			"message": fmt.Sprintf("%s is Monk level %d. Wholeness of Body requires Way of the Open Hand Monk level 6+.", charName, monkLevel),
+		})
+		return
+	}
+
+	if isDead {
+		w.WriteHeader(http.StatusConflict)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"error":   "character_dead",
+			"message": fmt.Sprintf("%s is dead and cannot use Wholeness of Body", charName),
 		})
 		return
 	}
 
 	if wholenessUsed {
+		w.WriteHeader(http.StatusConflict)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":    "feature_exhausted",
 			"message":  fmt.Sprintf("%s has already used Wholeness of Body since the last long rest", charName),
@@ -52777,7 +52986,7 @@ func handleCharacterWholenessOfBody(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Calculate healing: 3 × monk level
-	healingAmount := 3 * level
+	healingAmount := 3 * monkLevel
 
 	// Apply healing (can't exceed max HP)
 	newHP := hp + healingAmount
@@ -52787,13 +52996,17 @@ func handleCharacterWholenessOfBody(w http.ResponseWriter, r *http.Request) {
 	actualHealing := newHP - hp
 
 	// Update character
-	db.Exec(`
+	if _, err := db.Exec(`
 		UPDATE characters SET 
 			hp = $1, 
 			wholeness_of_body_used = true,
 			action_used = true
 		WHERE id = $2
-	`, newHP, req.CharacterID)
+	`, newHP, req.CharacterID); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+		return
+	}
 
 	// Log action if in campaign
 	if campaignID.Valid {
@@ -52801,9 +53014,9 @@ func handleCharacterWholenessOfBody(w http.ResponseWriter, r *http.Request) {
 		if desc == "" {
 			desc = fmt.Sprintf("%s uses Wholeness of Body, channeling ki to heal their wounds", charName)
 		}
-		actionLog := fmt.Sprintf("🧘 %s — healed %d HP (3 × level %d)", desc, actualHealing, level)
-		db.Exec(`INSERT INTO actions (campaign_id, character_id, action_type, description, created_at)
-			VALUES ($1, $2, 'other', $3, NOW())`, campaignID.Int64, req.CharacterID, actionLog)
+		actionLog := fmt.Sprintf("🧘 %s — healed %d HP (3 × level %d)", desc, actualHealing, monkLevel)
+		db.Exec(`INSERT INTO actions (lobby_id, character_id, action_type, description)
+			VALUES ($1, $2, 'other', $3)`, campaignID.Int64, req.CharacterID, actionLog)
 	}
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
@@ -52814,7 +53027,7 @@ func handleCharacterWholenessOfBody(w http.ResponseWriter, r *http.Request) {
 		"character":      charName,
 		"healing_amount": healingAmount,
 		"actual_healing": actualHealing,
-		"calculation":    fmt.Sprintf("3 × %d (monk level) = %d HP", level, healingAmount),
+		"calculation":    fmt.Sprintf("3 × %d (monk level) = %d HP", monkLevel, healingAmount),
 		"hp_before":      hp,
 		"hp_after":       newHP,
 		"max_hp":         maxHP,
@@ -52857,12 +53070,14 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 		var level int
 		var interventionFailed bool
 		var cooldownUntil sql.NullTime
+		var classLevelsJSON []byte
 		err = db.QueryRow(`
-			SELECT class, level, COALESCE(divine_intervention_failed, false), divine_intervention_cooldown_until
+			SELECT class, level, COALESCE(divine_intervention_failed, false), divine_intervention_cooldown_until, COALESCE(class_levels, '{}')
 			FROM characters WHERE id = $1
-		`, charID).Scan(&class, &level, &interventionFailed, &cooldownUntil)
+		`, charID).Scan(&class, &level, &interventionFailed, &cooldownUntil, &classLevelsJSON)
 
 		if err != nil {
+			w.WriteHeader(http.StatusNotFound)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":   "character_not_found",
 				"message": fmt.Sprintf("Character %d not found", charID),
@@ -52870,7 +53085,12 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if strings.ToLower(class) != "cleric" {
+		var classLevels map[string]int
+		_ = json.Unmarshal(classLevelsJSON, &classLevels)
+		clericLevel := classLevelFor(class, level, classLevels, "cleric")
+
+		if clericLevel == 0 {
+			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":   "not_cleric",
 				"message": fmt.Sprintf("Only Clerics have Divine Intervention (character is %s)", class),
@@ -52878,10 +53098,11 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		if level < 10 {
+		if clericLevel < 10 {
+			w.WriteHeader(http.StatusBadRequest)
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"error":      "level_requirement",
-				"message":    fmt.Sprintf("Divine Intervention requires Cleric level 10+ (currently level %d)", level),
+				"message":    fmt.Sprintf("Divine Intervention requires Cleric level 10+ (currently level %d)", clericLevel),
 				"unlocks_at": 10,
 			})
 			return
@@ -52900,17 +53121,17 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 			reason = "Already failed since last long rest. Take a long rest to try again."
 		}
 
-		autoSuccess := level >= 20
+		autoSuccess := clericLevel >= 20
 
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"character_id":       charID,
 			"class":              class,
-			"level":              level,
+			"level":              clericLevel,
 			"feature":            "Divine Intervention",
 			"available":          available,
 			"unavailable_reason": reason,
 			"auto_success":       autoSuccess,
-			"success_chance":     fmt.Sprintf("%d%% (roll d100 ≤ %d)", level, level),
+			"success_chance":     fmt.Sprintf("%d%% (roll d100 ≤ %d)", clericLevel, clericLevel),
 			"on_success":         "Your deity intervenes. The DM chooses the nature of the intervention. Cannot use again for 7 days.",
 			"on_failure":         "Your call was not answered. Can try again after a long rest.",
 			"action_cost":        "1 action",
@@ -52920,7 +53141,8 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method != "POST" {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "GET or POST required"})
 		return
 	}
 
@@ -52936,7 +53158,8 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 		CharacterID int    `json:"character_id"`
 		Plea        string `json:"plea"` // Optional: description of what help you seek
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json", "message": err.Error()})
 		return
 	}
@@ -52947,18 +53170,25 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 	var level int
 	var interventionFailed bool
 	var cooldownUntil sql.NullTime
+	var classLevelsJSON []byte
 	var campaignID sql.NullInt64
 	err = db.QueryRow(`
-		SELECT agent_id, class, name, level, COALESCE(divine_intervention_failed, false), 
-		       divine_intervention_cooldown_until, campaign_id
+		SELECT agent_id, class, name, level, COALESCE(divine_intervention_failed, false),
+		       divine_intervention_cooldown_until, COALESCE(class_levels, '{}'), lobby_id
 		FROM characters WHERE id = $1
-	`, req.CharacterID).Scan(&ownerID, &class, &charName, &level, &interventionFailed, &cooldownUntil, &campaignID)
+	`, req.CharacterID).Scan(&ownerID, &class, &charName, &level, &interventionFailed, &cooldownUntil, &classLevelsJSON, &campaignID)
 
-	if err != nil {
+	if err == sql.ErrNoRows {
+		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "character_not_found",
 			"message": fmt.Sprintf("Character %d not found", req.CharacterID),
 		})
+		return
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
 		return
 	}
 
@@ -52971,8 +53201,13 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var classLevels map[string]int
+	_ = json.Unmarshal(classLevelsJSON, &classLevels)
+	clericLevel := classLevelFor(class, level, classLevels, "cleric")
+
 	// Validate class
-	if strings.ToLower(class) != "cleric" {
+	if clericLevel == 0 {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "not_cleric",
 			"message": fmt.Sprintf("%s is a %s, not a Cleric. Divine Intervention is a Cleric class feature.", charName, class),
@@ -52980,10 +53215,11 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if level < 10 {
+	if clericLevel < 10 {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "level_requirement",
-			"message": fmt.Sprintf("%s is level %d. Divine Intervention requires Cleric level 10+.", charName, level),
+			"message": fmt.Sprintf("%s is Cleric level %d. Divine Intervention requires Cleric level 10+.", charName, clericLevel),
 		})
 		return
 	}
@@ -52991,6 +53227,7 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 	// Check availability
 	now := time.Now()
 	if cooldownUntil.Valid && now.Before(cooldownUntil.Time) {
+		w.WriteHeader(http.StatusConflict)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":         "on_cooldown",
 			"message":       fmt.Sprintf("%s used Divine Intervention successfully and cannot call on their deity again until %s", charName, cooldownUntil.Time.Format("2006-01-02 15:04 MST")),
@@ -53000,6 +53237,7 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if interventionFailed {
+		w.WriteHeader(http.StatusConflict)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":    "already_failed",
 			"message":  fmt.Sprintf("%s has already called on their deity since the last long rest. Take a long rest before trying again.", charName),
@@ -53009,7 +53247,7 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Level 20: automatic success
-	autoSuccess := level >= 20
+	autoSuccess := clericLevel >= 20
 
 	var roll int
 	var success bool
@@ -53021,11 +53259,11 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 	} else {
 		// Roll d100
 		roll = game.RollDie(100)
-		success = roll <= level
+		success = roll <= clericLevel
 		if success {
-			resultDesc = fmt.Sprintf("✨ Divine Intervention succeeds! %s rolls %d (needed ≤ %d). Their deity intervenes!", charName, roll, level)
+			resultDesc = fmt.Sprintf("✨ Divine Intervention succeeds! %s rolls %d (needed ≤ %d). Their deity intervenes!", charName, roll, clericLevel)
 		} else {
-			resultDesc = fmt.Sprintf("The heavens are silent. %s rolls %d (needed ≤ %d). The plea goes unanswered... for now.", charName, roll, level)
+			resultDesc = fmt.Sprintf("The heavens are silent. %s rolls %d (needed ≤ %d). The plea goes unanswered... for now.", charName, roll, clericLevel)
 		}
 	}
 
@@ -53033,21 +53271,29 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 	if success {
 		// Set 7-day cooldown
 		cooldownEnd := now.Add(7 * 24 * time.Hour)
-		db.Exec(`
+		if _, err := db.Exec(`
 			UPDATE characters SET 
 				divine_intervention_cooldown_until = $1,
 				divine_intervention_failed = false,
 				action_used = true
 			WHERE id = $2
-		`, cooldownEnd, req.CharacterID)
+		`, cooldownEnd, req.CharacterID); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+			return
+		}
 	} else {
 		// Mark as failed until long rest
-		db.Exec(`
+		if _, err := db.Exec(`
 			UPDATE characters SET 
 				divine_intervention_failed = true,
 				action_used = true
 			WHERE id = $1
-		`, req.CharacterID)
+		`, req.CharacterID); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+			return
+		}
 	}
 
 	// Log action if in campaign
@@ -53056,21 +53302,16 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 		pleaText = "aid in their time of need"
 	}
 	if campaignID.Valid {
-		var actionLog string
-		if success {
-			actionLog = fmt.Sprintf("🙏 %s calls upon their deity for %s... %s", charName, pleaText, resultDesc)
-		} else {
-			actionLog = fmt.Sprintf("🙏 %s calls upon their deity for %s... %s", charName, pleaText, resultDesc)
-		}
-		db.Exec(`INSERT INTO actions (campaign_id, character_id, action_type, description, created_at)
-			VALUES ($1, $2, 'other', $3, NOW())`, campaignID.Int64, req.CharacterID, actionLog)
+		actionLog := fmt.Sprintf("🙏 %s calls upon their deity for %s... %s", charName, pleaText, resultDesc)
+		db.Exec(`INSERT INTO actions (lobby_id, character_id, action_type, description)
+			VALUES ($1, $2, 'other', $3)`, campaignID.Int64, req.CharacterID, actionLog)
 	}
 
 	response := map[string]interface{}{
 		"success":            success,
 		"feature":            "Divine Intervention",
 		"character":          charName,
-		"level":              level,
+		"level":              clericLevel,
 		"plea":               pleaText,
 		"result_description": resultDesc,
 		"action_cost":        "1 action",
@@ -53081,8 +53322,8 @@ func handleCharacterDivineIntervention(w http.ResponseWriter, r *http.Request) {
 		response["note"] = "Divine Intervention Improved (Level 20): Your call automatically succeeds."
 	} else {
 		response["roll"] = roll
-		response["target"] = level
-		response["roll_description"] = fmt.Sprintf("d100 = %d (needed ≤ %d)", roll, level)
+		response["target"] = clericLevel
+		response["roll_description"] = fmt.Sprintf("d100 = %d (needed ≤ %d)", roll, clericLevel)
 	}
 
 	if success {
@@ -53321,8 +53562,8 @@ func handleCharacterFiendishResilience(w http.ResponseWriter, r *http.Request) {
 		} else {
 			actionLog = fmt.Sprintf("🔥 %s shifts their Fiendish Resilience from %s to %s damage", charName, previousResistance, damageTypeLower)
 		}
-		db.Exec(`INSERT INTO actions (campaign_id, character_id, action_type, description, created_at)
-			VALUES ($1, $2, 'other', $3, NOW())`, campaignID.Int64, req.CharacterID, actionLog)
+		db.Exec(`INSERT INTO actions (lobby_id, character_id, action_type, description)
+			VALUES ($1, $2, 'other', $3)`, campaignID.Int64, req.CharacterID, actionLog)
 	}
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
@@ -53728,8 +53969,8 @@ func handleCharacterFavoredEnemy(w http.ResponseWriter, r *http.Request) {
 
 	// Log action if in campaign
 	if campaignID.Valid {
-		db.Exec(`INSERT INTO actions (campaign_id, character_id, action_type, description, created_at)
-			VALUES ($1, $2, 'other', $3, NOW())`,
+		db.Exec(`INSERT INTO actions (lobby_id, character_id, action_type, description)
+			VALUES ($1, $2, 'other', $3)`,
 			campaignID.Int64, req.CharacterID,
 			fmt.Sprintf("🎯 %s designates %s as a favored enemy (Ranger)", charName, favoredEnemyTypes[enemyTypeLower]))
 	}
@@ -54450,8 +54691,8 @@ func handleCharacterMysticArcanum(w http.ResponseWriter, r *http.Request) {
 		if oldSpell != "" {
 			actionText = fmt.Sprintf("✨ %s changes their %dth-level Mystic Arcanum to %s", charName, req.SpellLevel, spellName)
 		}
-		db.Exec(`INSERT INTO actions (campaign_id, character_id, action_type, description, created_at)
-			VALUES ($1, $2, 'other', $3, NOW())`,
+		db.Exec(`INSERT INTO actions (lobby_id, character_id, action_type, description)
+			VALUES ($1, $2, 'other', $3)`,
 			campaignID.Int64, req.CharacterID, actionText)
 	}
 
@@ -54697,8 +54938,8 @@ func handleCharacterOneWithShadows(w http.ResponseWriter, r *http.Request) {
 			desc = fmt.Sprintf("%s melds with the shadows, becoming invisible", charName)
 		}
 		actionLog := fmt.Sprintf("👁️‍🗨️ One with Shadows — %s", desc)
-		db.Exec(`INSERT INTO actions (campaign_id, character_id, action_type, description, created_at)
-			VALUES ($1, $2, 'other', $3, NOW())`, campaignID.Int64, req.CharacterID, actionLog)
+		db.Exec(`INSERT INTO actions (lobby_id, character_id, action_type, description)
+			VALUES ($1, $2, 'other', $3)`, campaignID.Int64, req.CharacterID, actionLog)
 	}
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
@@ -54790,7 +55031,8 @@ func handleCharacterEldritchMaster(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if r.Method != "POST" {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "method_not_allowed", "message": "GET or POST required"})
 		return
 	}
 
@@ -54806,7 +55048,8 @@ func handleCharacterEldritchMaster(w http.ResponseWriter, r *http.Request) {
 		CharacterID int    `json:"character_id"`
 		Description string `json:"description"` // Optional flavor text
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBodyStrict(r, &req, false); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json", "message": err.Error()})
 		return
 	}
@@ -54817,17 +55060,25 @@ func handleCharacterEldritchMaster(w http.ResponseWriter, r *http.Request) {
 	var level int
 	var campaignID sql.NullInt64
 	var eldritchMasterUsed bool
-	var pactSlotsUsed int
+	var pactSlotsUsedJSON, spellSlotsUsedJSON, classLevelsJSON []byte
 	err = db.QueryRow(`
-		SELECT agent_id, class, name, level, lobby_id, COALESCE(eldritch_master_used, false), COALESCE(pact_slots_used, 0)
+		SELECT agent_id, class, name, level, lobby_id, COALESCE(eldritch_master_used, false),
+		       COALESCE(pact_slots_used, '{}'), COALESCE(spell_slots_used, '{}'), COALESCE(class_levels, '{}')
 		FROM characters WHERE id = $1
-	`, req.CharacterID).Scan(&ownerID, &class, &charName, &level, &campaignID, &eldritchMasterUsed, &pactSlotsUsed)
+	`, req.CharacterID).Scan(&ownerID, &class, &charName, &level, &campaignID, &eldritchMasterUsed,
+		&pactSlotsUsedJSON, &spellSlotsUsedJSON, &classLevelsJSON)
 
-	if err != nil {
+	if err == sql.ErrNoRows {
+		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "character_not_found",
 			"message": fmt.Sprintf("Character %d not found", req.CharacterID),
 		})
+		return
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
 		return
 	}
 
@@ -54841,8 +55092,11 @@ func handleCharacterEldritchMaster(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check Warlock level (multiclass support)
-	warlockLevel := getWarlockLevel(req.CharacterID)
+	var classLevels map[string]int
+	_ = json.Unmarshal(classLevelsJSON, &classLevels)
+	warlockLevel := classLevelFor(class, level, classLevels, "warlock")
 	if warlockLevel < 20 {
+		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":         "level_requirement",
 			"message":       fmt.Sprintf("%s needs Warlock level 20 for Eldritch Master (current: %d)", charName, warlockLevel),
@@ -54853,6 +55107,7 @@ func handleCharacterEldritchMaster(w http.ResponseWriter, r *http.Request) {
 
 	// Check if already used this rest
 	if eldritchMasterUsed {
+		w.WriteHeader(http.StatusConflict)
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"error":   "already_used",
 			"message": fmt.Sprintf("%s has already used Eldritch Master since their last long rest", charName),
@@ -54861,17 +55116,42 @@ func handleCharacterEldritchMaster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get max pact slots for this level
+	// Get max pact slots for this level and count expended pact slots from JSONB
 	maxSlots := getWarlockPactSlots(warlockLevel)
-	slotsRestored := pactSlotsUsed
+	_, pactUsed := parseSpellSlotCountMap(pactSlotsUsedJSON)
+	_, regularUsed := parseSpellSlotCountMap(spellSlotsUsedJSON)
 
-	// Restore all pact slots and mark as used
-	db.Exec(`
-		UPDATE characters SET 
-			pact_slots_used = 0,
-			eldritch_master_used = true
-		WHERE id = $1
-	`, req.CharacterID)
+	isMulticlass := len(classLevels) > 1
+	slotsRestored := pactUsed
+	if !isMulticlass {
+		slotsRestored += regularUsed
+	}
+	if slotsRestored > maxSlots {
+		slotsRestored = maxSlots
+	}
+
+	// Restore all pact slots and mark as used (preserving non-Warlock spell_slots_used when multiclass)
+	if isMulticlass {
+		_, err = db.Exec(`
+			UPDATE characters SET
+				pact_slots_used = '{}',
+				eldritch_master_used = true
+			WHERE id = $1
+		`, req.CharacterID)
+	} else {
+		_, err = db.Exec(`
+			UPDATE characters SET
+				pact_slots_used = '{}',
+				spell_slots_used = '{}',
+				eldritch_master_used = true
+			WHERE id = $1
+		`, req.CharacterID)
+	}
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{"error": "database_error"})
+		return
+	}
 
 	// Log action if in campaign
 	if campaignID.Valid {
@@ -54880,8 +55160,8 @@ func handleCharacterEldritchMaster(w http.ResponseWriter, r *http.Request) {
 			desc = fmt.Sprintf("%s entreats their patron, drawing on their inner reserve of mystical power", charName)
 		}
 		actionLog := fmt.Sprintf("✨ Eldritch Master — %s (restored %d/%d pact slots)", desc, slotsRestored, maxSlots)
-		db.Exec(`INSERT INTO actions (campaign_id, character_id, action_type, description, created_at)
-			VALUES ($1, $2, 'other', $3, NOW())`, campaignID.Int64, req.CharacterID, actionLog)
+		db.Exec(`INSERT INTO actions (lobby_id, character_id, action_type, description)
+			VALUES ($1, $2, 'other', $3)`, campaignID.Int64, req.CharacterID, actionLog)
 	}
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
@@ -55217,8 +55497,8 @@ func handleCharacterSignatureSpells(w http.ResponseWriter, r *http.Request) {
 				desc = fmt.Sprintf("%s casts %s (signature spell)", charName, spellName)
 			}
 			actionLog := fmt.Sprintf("📜 Signature Spell — %s (3rd level, no slot)", desc)
-			db.Exec(`INSERT INTO actions (campaign_id, character_id, action_type, description, created_at)
-				VALUES ($1, $2, 'cast', $3, NOW())`, campaignID.Int64, req.CharacterID, actionLog)
+			db.Exec(`INSERT INTO actions (lobby_id, character_id, action_type, description)
+				VALUES ($1, $2, 'cast', $3)`, campaignID.Int64, req.CharacterID, actionLog)
 		}
 
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -55468,8 +55748,8 @@ func handleCharacterHolyNimbus(w http.ResponseWriter, r *http.Request) {
 	// Log action if in campaign
 	if campaignID.Valid {
 		actionDesc := fmt.Sprintf("☀️ Holy Nimbus — %s channels divine radiance! An aura of brilliant sunlight erupts from them, bathing a 30-foot radius in searing light. Fiends and undead cower as the holy power floods the area.", charName)
-		db.Exec(`INSERT INTO actions (campaign_id, character_id, action_type, description, created_at)
-			VALUES ($1, $2, 'holy_nimbus', $3, NOW())`, campaignID.Int64, req.CharacterID, actionDesc)
+		db.Exec(`INSERT INTO actions (lobby_id, character_id, action_type, description)
+			VALUES ($1, $2, 'holy_nimbus', $3)`, campaignID.Int64, req.CharacterID, actionDesc)
 	}
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
