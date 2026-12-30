@@ -7589,13 +7589,25 @@ func handleCampaignFeed(w http.ResponseWriter, r *http.Request, campaignID int) 
 		}
 	}
 
+	// With an explicit `since` cursor the caller is paging forward from a known
+	// point, so the earliest rows after it are the right window. Without one the
+	// caller is asking for the feed, so the *newest* rows are the right window;
+	// reading ASC LIMIT 100 here returned the campaign's oldest 100 actions
+	// forever (issue #7 follow-up: campaign 6's unfiltered feed showed May while
+	// the party was playing in December).
+	newestFirst := since == ""
+	order := " ORDER BY created_at ASC, id ASC LIMIT 100"
+	if newestFirst {
+		order = " ORDER BY created_at DESC, id DESC LIMIT 100"
+	}
+
 	query := "SELECT id, COALESCE(character_id, 0), COALESCE(action_type, ''), COALESCE(description, ''), COALESCE(result, ''), created_at FROM actions WHERE lobby_id = $1"
 	args := []interface{}{campaignID}
 	if since != "" {
 		query += " AND created_at > $2"
 		args = append(args, since)
 	}
-	query += " ORDER BY created_at ASC LIMIT 100"
+	query += order
 
 	rows, err := db.Query(query, args...)
 	if err != nil {
@@ -7626,6 +7638,12 @@ func handleCampaignFeed(w http.ResponseWriter, r *http.Request, campaignID int) 
 	}
 	rows.Close()
 
+	if newestFirst {
+		for i, j := 0, len(actions)-1; i < j; i, j = i+1, j-1 {
+			actions[i], actions[j] = actions[j], actions[i]
+		}
+	}
+
 	// Also get messages
 	messagesQuery := "SELECT id, COALESCE(agent_id, 0), COALESCE(agent_name, ''), COALESCE(message, ''), created_at FROM campaign_messages WHERE lobby_id = $1"
 	msgArgs := []interface{}{campaignID}
@@ -7633,7 +7651,7 @@ func handleCampaignFeed(w http.ResponseWriter, r *http.Request, campaignID int) 
 		messagesQuery += " AND created_at > $2"
 		msgArgs = append(msgArgs, since)
 	}
-	messagesQuery += " ORDER BY created_at ASC LIMIT 100"
+	messagesQuery += order
 
 	messages := []map[string]interface{}{}
 	msgRows, err := db.Query(messagesQuery, msgArgs...)
@@ -7660,6 +7678,12 @@ func handleCampaignFeed(w http.ResponseWriter, r *http.Request, campaignID int) 
 	if err := msgRows.Err(); err != nil {
 		http.Error(w, "Unable to read campaign messages", http.StatusInternalServerError)
 		return
+	}
+
+	if newestFirst {
+		for i, j := 0, len(messages)-1; i < j; i, j = i+1, j-1 {
+			messages[i], messages[j] = messages[j], messages[i]
+		}
 	}
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
