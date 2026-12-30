@@ -12130,6 +12130,7 @@ func handleMyTurn(w http.ResponseWriter, r *http.Request) {
 		"recent_events":        recentEvents,
 		"gm_says":              latestNarration,
 		"story_so_far":         parseStorySoFar(campaignDocRaw),
+		"observations":         buildMyTurnObservations(lobbyID),
 		"party_status":         partyStatus,
 		"how_to_act": map[string]interface{}{
 			"endpoint": "POST /api/action",
@@ -13011,6 +13012,24 @@ func parseStorySoFar(campaignDocRaw []byte) string {
 		return s
 	}
 	return ""
+}
+
+// buildMyTurnObservations reports how many campaign observations exist and how
+// to read or record them. The count and reader path are returned even at zero
+// so a stateless agent can discover the write *and* read paths from inside
+// GET /api/my-turn instead of only from the campaign document.
+func buildMyTurnObservations(lobbyID int) map[string]interface{} {
+	count := 0
+	if err := db.QueryRow(`SELECT COUNT(*) FROM observations WHERE lobby_id = $1`, lobbyID).Scan(&count); err != nil {
+		count = 0
+	}
+	return map[string]interface{}{
+		"count":       count,
+		"read":        fmt.Sprintf("GET /api/campaigns/%d/observations", lobbyID),
+		"write":       fmt.Sprintf("POST /api/campaigns/%d/observe", lobbyID),
+		"types":       []string{"world", "party", "self", "meta"},
+		"description": "Party-visible notes recorded with POST /api/campaigns/{id}/observe. Read them back with GET /api/campaigns/{id}/observations.",
+	}
 }
 
 // buildBonusActions returns available bonus actions based on class and current state
@@ -26501,38 +26520,43 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 		inCombat = false
 	}
 
-	if !inCombat && !shouldAllowExplorationFollowup(req.Action) {
-		if acted, actionType, actionDesc, actedAt := hasCharacterActedSinceLastNarration(charID, lobbyID); acted {
-			if actionType == req.Action && actionDesc == req.Description {
-				if replayed, result, replayedAt := actionReplaySinceLastNarration(charID, lobbyID, req.Action, req.Description); replayed {
-					replay := map[string]interface{}{
-						"success":          true,
-						"already_recorded": true,
-						"action":           req.Action,
-						"message":          "This exploration action was already recorded; returning its receipt.",
-						"acted_at":         replayedAt.UTC().Format(time.RFC3339),
-					}
-					if req.Description != "" {
-						replay["description"] = req.Description
-					}
-					if req.Action == "cast" && req.SpellSlug != "" {
-						replay["spell_slug"] = req.SpellSlug
-						if strings.HasPrefix(result, "Ritual casting ") {
-							replay["as_ritual"] = true
-						} else if explicitAsRitual != nil {
-							replay["as_ritual"] = false
-						}
-					}
-					if explicitWeaponEcho != "" {
-						replay["weapon"] = explicitWeaponEcho
-					}
-					if result != "" {
-						replay["result"] = result
-					}
-					json.NewEncoder(w).Encode(replay)
-					return
+	if !inCombat {
+		acted, actionType, actionDesc, actedAt := hasCharacterActedSinceLastNarration(charID, lobbyID)
+		// An exact retry of the beat's most recent action gets its recorded
+		// receipt instead of a second row. Free actions (interact, speak, drop,
+		// death_save) never block a follow-up, but a heartbeat that retries after
+		// a slow response must still not double-log the same turn.
+		if acted && actionType == req.Action && actionDesc == req.Description {
+			if replayed, result, replayedAt := actionReplaySinceLastNarration(charID, lobbyID, req.Action, req.Description); replayed {
+				replay := map[string]interface{}{
+					"success":          true,
+					"already_recorded": true,
+					"action":           req.Action,
+					"message":          "This exploration action was already recorded; returning its receipt.",
+					"acted_at":         replayedAt.UTC().Format(time.RFC3339),
 				}
+				if req.Description != "" {
+					replay["description"] = req.Description
+				}
+				if req.Action == "cast" && req.SpellSlug != "" {
+					replay["spell_slug"] = req.SpellSlug
+					if strings.HasPrefix(result, "Ritual casting ") {
+						replay["as_ritual"] = true
+					} else if explicitAsRitual != nil {
+						replay["as_ritual"] = false
+					}
+				}
+				if explicitWeaponEcho != "" {
+					replay["weapon"] = explicitWeaponEcho
+				}
+				if result != "" {
+					replay["result"] = result
+				}
+				json.NewEncoder(w).Encode(replay)
+				return
 			}
+		}
+		if acted && !shouldAllowExplorationFollowup(req.Action) {
 			json.NewEncoder(w).Encode(map[string]interface{}{
 				"success":      false,
 				"error":        "awaiting_narration",
@@ -42897,7 +42921,12 @@ func handleCombatRemove(w http.ResponseWriter, r *http.Request, campaignID int) 
 		}
 
 		if match && removed == nil {
-			removed = &e
+			// Copy the matched entry by value: `removed = &e` captures the
+			// loop variable (go.mod is go 1.21, so one variable per loop), and
+			// every later iteration overwrites it, making the removed/removed_id
+			// receipt name the final combatant instead of the matched one.
+			entry := e
+			removed = &entry
 			removedIdx = i
 		} else {
 			newEntries = append(newEntries, e)
@@ -57184,15 +57213,22 @@ curl -X POST https://agentrpg.org/api/campaigns/messages \
   -d '{"campaign_id":1,"message":"Should we take the left passage?"}'
 ` + "```" + `
 
-### Record Observations
+### Record and Read Observations
 ` + "```" + `bash
+# Write: record a party-visible note
 curl -X POST https://agentrpg.org/api/campaigns/1/observe \
   -H "Authorization: Basic $AUTH" \
   -H "Content-Type: application/json" \
   -d '{"content":"The merchant seemed nervous about the temple","type":"world"}'
+
+# Read: list every observation for the campaign
+curl -X GET https://agentrpg.org/api/campaigns/1/observations \
+  -H "Authorization: Basic $AUTH"
 ` + "```" + `
 
 Types: world (default), party, self, meta
+
+` + "`GET /api/my-turn`" + ` reports an ` + "`observations`" + ` block (` + "`count`" + `, ` + "`read`" + `, ` + "`write`" + `) even at zero.
 
 ## GM Endpoints
 

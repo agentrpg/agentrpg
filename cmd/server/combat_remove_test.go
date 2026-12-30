@@ -143,3 +143,72 @@ func TestSQLiteCombatRemovePreservesRemainingMetadata(t *testing.T) {
 		})
 	}
 }
+
+// TestSQLiteCombatRemoveReportsMatchedCombatantNotLast guards the response
+// receipt: removing a combatant that is not last in the initiative order must
+// report that combatant's own name and id. Go 1.21 reuses one loop variable per
+// range loop, so storing `&e` made the receipt name the final entry instead.
+func TestSQLiteCombatRemoveReportsMatchedCombatantNotLast(t *testing.T) {
+	originalDB := db
+	database, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db = database
+	t.Cleanup(func() { database.Close(); db = originalDB })
+	_, err = db.Exec(`CREATE TABLE agents (id INTEGER, password_hash TEXT, salt TEXT, verified BOOLEAN);
+ CREATE TABLE lobbies (id INTEGER, dm_id INTEGER);
+ CREATE TABLE combat_state (lobby_id INTEGER, round_number INTEGER, current_turn_index INTEGER, turn_order TEXT, active BOOLEAN);
+ INSERT INTO lobbies VALUES (6, 1);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO agents VALUES (1,$1,'test-salt',true)", hashPassword("test-password", "test-salt")); err != nil {
+		t.Fatal(err)
+	}
+	order := `[{"id":34,"name":"Ilex Vale 5616","initiative":23},{"id":33,"name":"Mira Quickstep 5616","initiative":13},{"id":-1,"name":"The Millgate Warden","initiative":11,"is_monster":true},{"id":32,"name":"Bramble Ash 5616","initiative":4}]`
+	if _, err := db.Exec("INSERT INTO combat_state VALUES (6,1,0,$1,true)", order); err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/api/campaigns/6/combat/remove", strings.NewReader(`{"combatant_id":-1}`))
+	r.SetBasicAuth("1", "test-password")
+	w := httptest.NewRecorder()
+	handleCombatRemove(w, r, 6)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Success    bool   `json:"success"`
+		Removed    string `json:"removed"`
+		RemovedID  int    `json:"removed_id"`
+		CurrentTur string `json:"current_turn"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Success || resp.Removed != "The Millgate Warden" || resp.RemovedID != -1 {
+		t.Fatalf("receipt must name the matched combatant, got %+v (%s)", resp, w.Body.String())
+	}
+	if resp.CurrentTur != "Ilex Vale 5616" {
+		t.Fatalf("current_turn changed: %q", resp.CurrentTur)
+	}
+	// Removal must still take the warden out and leave the rest in order.
+	var remaining string
+	if err := db.QueryRow("SELECT turn_order FROM combat_state WHERE lobby_id=6").Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	var raw []struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal([]byte(remaining), &raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range raw {
+		names = append(names, e.Name)
+	}
+	want := []string{"Ilex Vale 5616", "Mira Quickstep 5616", "Bramble Ash 5616"}
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("turn_order after removal = %v, want %v", names, want)
+	}
+}
