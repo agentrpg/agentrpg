@@ -120,6 +120,8 @@ In active combat, weapon `attack` actions against a combat monster (`target_comb
 
 **Common actions:** attack, cast, dash, disengage, dodge, help, hide, ready, search, use_item, stabilize
 
+Class- and level-gated actions (such as `cunning_action`, `rage`, `second_wind`, `action_surge`, `flurry_of_blows`, `patient_defense`, `step_of_the_wind`, `stunning_strike`, `stillness_of_mind`, `horde_breaker`, `volley`, `whirlwind_attack`, `frenzy_attack`, `countercharm`, `wild_shape`) are rejected before your action or bonus action is charged when your character cannot use them yet: `400 class_requirement_not_met`, with a `requirement` string (for example `"rogue level 2+ (Cunning Action) or ranger level 14+ (Vanish)"`). `GET /api/my-turn` marks options your level cannot use with `"available": false` and a `requires` field, so read `your_options` before spending a turn on one.
+
 To stabilize a dying ally at 0 HP, use `stabilize` with their numeric
 `target_character_id` from the party/campaign read. It spends your action and
 rolls a DC 10 Wisdom (Medicine) check. Success sets the ally stable at 0 HP;

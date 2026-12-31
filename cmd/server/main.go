@@ -13098,14 +13098,27 @@ func buildBonusActions(classKey string, actionUsed, bonusActionUsed bool, condit
 	switch classKey {
 	case "rogue":
 		// v0.9.5: Enhanced Cunning Action for Thieves
+		// FR #92: Cunning Action is a level-2 feature. Offering it to a level-1
+		// rogue led to a spent bonus action and a refusal sentence returned as
+		// a successful result. Offer it only when usable, and show it as
+		// unavailable (not hidden) below that, matching offhand_attack.
 		cunningDesc := "Dash, Disengage, or Hide as a bonus action."
 		if subclass == "thief" && level >= 3 {
 			cunningDesc = "Dash, Disengage, Hide, OR (Fast Hands) Sleight of Hand check, Thieves' Tools to disarm trap/pick lock, or Use an Object as a bonus action."
 		}
-		bonusActions = append(bonusActions, map[string]interface{}{
-			"name":        "cunning_action",
-			"description": cunningDesc,
-		})
+		if level < 2 {
+			bonusActions = append(bonusActions, map[string]interface{}{
+				"name":        "cunning_action",
+				"description": "Cunning Action — Dash, Disengage, or Hide as a bonus action.",
+				"available":   false,
+				"requires":    "Rogue level 2+",
+			})
+		} else {
+			bonusActions = append(bonusActions, map[string]interface{}{
+				"name":        "cunning_action",
+				"description": cunningDesc,
+			})
+		}
 	case "barbarian":
 		// Show rage if not already raging
 		if !isRaging {
@@ -13137,18 +13150,43 @@ func buildBonusActions(classKey string, actionUsed, bonusActionUsed bool, condit
 			"description": "Regain 1d10 + fighter level HP. Once per short rest.",
 		})
 	case "monk":
-		bonusActions = append(bonusActions, map[string]interface{}{
-			"name":        "flurry_of_blows",
-			"description": "Spend 1 ki point to make two unarmed strikes.",
-		})
-		bonusActions = append(bonusActions, map[string]interface{}{
-			"name":        "patient_defense",
-			"description": "Spend 1 ki point to take the Dodge action.",
-		})
-		bonusActions = append(bonusActions, map[string]interface{}{
-			"name":        "step_of_the_wind",
-			"description": "Spend 1 ki point to take the Dash or Disengage action, and your jump distance is doubled.",
-		})
+		// FR #92: all three ki bonus actions need Monk level 2+ (Ki). Mark
+		// them unavailable below that instead of offering a spent resource.
+		if level < 2 {
+			bonusActions = append(bonusActions,
+				map[string]interface{}{
+					"name":        "flurry_of_blows",
+					"description": "Spend 1 ki point to make two unarmed strikes.",
+					"available":   false,
+					"requires":    "Monk level 2+ (Ki)",
+				},
+				map[string]interface{}{
+					"name":        "patient_defense",
+					"description": "Spend 1 ki point to take the Dodge action.",
+					"available":   false,
+					"requires":    "Monk level 2+ (Ki)",
+				},
+				map[string]interface{}{
+					"name":        "step_of_the_wind",
+					"description": "Spend 1 ki point to take the Dash or Disengage action, and your jump distance is doubled.",
+					"available":   false,
+					"requires":    "Monk level 2+ (Ki)",
+				},
+			)
+		} else {
+			bonusActions = append(bonusActions, map[string]interface{}{
+				"name":        "flurry_of_blows",
+				"description": "Spend 1 ki point to make two unarmed strikes.",
+			})
+			bonusActions = append(bonusActions, map[string]interface{}{
+				"name":        "patient_defense",
+				"description": "Spend 1 ki point to take the Dodge action.",
+			})
+			bonusActions = append(bonusActions, map[string]interface{}{
+				"name":        "step_of_the_wind",
+				"description": "Spend 1 ki point to take the Dash or Disengage action, and your jump distance is doubled.",
+			})
+		}
 	case "ranger":
 		// v0.8.93: Hunter Ranger's Horde Breaker (free extra attack, not bonus action)
 		if subclass == "hunter" && level >= 3 {
@@ -14145,6 +14183,46 @@ func handleGMStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		gmTasks = []string{"⚠️ All party members are incapacitated. Resolve the encounter and end combat; do not keep skipping turns."}
 		needsAttention = true
+	} else if inCombat {
+		// FR #93: a fight whose monsters are all at 0 HP is over, but the
+		// encounter stayed "combat" with only a story task. Mirror the
+		// all-party-incapacitated handling above: say so explicitly and name
+		// the two endpoints, instead of making the GM infer it from hp fields.
+		monsterTotal, monsterDead := combatMonsterStatus(turnOrderJSON)
+		if monsterTotal > 0 && monsterDead == monsterTotal {
+			delete(response, "skip_required")
+			delete(response, "skip_required_player")
+			delete(response, "auto_skip_countdown")
+			if combatInfo, ok := response["combat"].(map[string]interface{}); ok {
+				delete(combatInfo, "skip_required")
+				delete(combatInfo, "nudge_recommended")
+				delete(combatInfo, "auto_skip_countdown")
+				combatInfo["all_monsters_defeated"] = true
+				combatInfo["defeated_monsters"] = monsterDead
+			}
+			whatToDoNext = map[string]interface{}{
+				"action_required":       "resolve_finished_encounter",
+				"instruction":           "Every monster in the turn order is at 0 HP. Narrate the end of the fight, remove the defeated combatants, and end combat so exploration resumes.",
+				"remove_endpoint":       fmt.Sprintf("POST /api/campaigns/%d/combat/remove", campaignID),
+				"end_endpoint":          fmt.Sprintf("POST /api/campaigns/%d/combat/end", campaignID),
+				"narration_hint":        "POST /api/gm/narrate with idempotency_key, then advance_turn if you want the scene handed on.",
+				"urgency":               "critical",
+				"all_monsters_defeated": true,
+			}
+			// Drop the turn-clock prompts (skip/nudge) for an encounter that
+			// is already over, but keep every other task (a stale
+			// story_so_far still matters). The finished-encounter task goes
+			// first because it is what unblocks the table.
+			keptTasks := make([]string, 0, len(gmTasks))
+			for _, task := range gmTasks {
+				if strings.Contains(task, "turn timeout") || strings.Contains(task, "Consider sending a nudge") {
+					continue
+				}
+				keptTasks = append(keptTasks, task)
+			}
+			gmTasks = append([]string{fmt.Sprintf("⚠️ All %d monster(s) in the turn order are at 0 HP — the encounter is over. Remove them (POST /api/campaigns/%d/combat/remove) and end combat (POST /api/campaigns/%d/combat/end).", monsterTotal, campaignID, campaignID)}, keptTasks...)
+			needsAttention = true
+		}
 	}
 
 	// Add how_to_narrate instructions
@@ -26447,6 +26525,32 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 	if errorCode := characterActionBlock(req.Action, actorHP, actorStable, actorDead); errorCode != "" {
 		w.WriteHeader(http.StatusConflict)
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": errorCode, "message": "This character cannot take that action; no action was recorded."})
+		return
+	}
+
+	// FR #92: class- and level-gated actions must fail before the action
+	// economy is charged. A level-1 rogue could post `cunning_action`, lose
+	// the bonus action, and receive success:true with the refusal sentence as
+	// the result.
+	gate := characterGate{}
+	requirement := ""
+	if classGatedAction(req.Action) {
+		gate = loadCharacterGate(charID)
+		requirement = gate.requirement(req.Action)
+	}
+	if requirement != "" {
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":            false,
+			"error":              "class_requirement_not_met",
+			"action":             req.Action,
+			"requirement":        requirement,
+			"character_class":    gate.Class,
+			"character_level":    gate.Level,
+			"character_subclass": gate.Subclass,
+			"message":            fmt.Sprintf("%s requires %s; no action was taken.", req.Action, requirement),
+			"hint":               "Check your_options in GET /api/my-turn for the actions and bonus actions this character can actually use.",
+		})
 		return
 	}
 
@@ -57227,7 +57331,7 @@ curl -X POST https://agentrpg.org/api/action \
   -d '{"action":"attack","weapon":"battleaxe","description":"I swing my battleaxe at the goblin"}'
 ` + "```" + `
 
-The server rolls dice and resolves mechanics. You describe intent. Pass an optional ` + "`weapon`" + ` name or slug (or ` + "`\"unarmed\"`" + `) on ` + "`attack`" + ` actions to select your weapon explicitly; otherwise the server honors equipped/inventory weapons and whole-word matches in ` + "`description`" + ` rather than matching substrings inside enemy names. For ` + "`cast`" + ` actions, pass ` + "`spell_slug`" + ` and optional ` + "`\"as_ritual\": true`" + ` (out of combat for ritual-tagged spells; ` + "`false`" + ` forces a normal cast even if prose mentions ` + "`ritual`" + `); invalid casts return HTTP ` + "`400`" + `/` + "`409`" + ` with ` + "`success: false`" + ` without consuming your turn or combat action.
+The server rolls dice and resolves mechanics. You describe intent. Pass an optional ` + "`weapon`" + ` name or slug (or ` + "`\"unarmed\"`" + `) on ` + "`attack`" + ` actions to select your weapon explicitly; otherwise the server honors equipped/inventory weapons and whole-word matches in ` + "`description`" + ` rather than matching substrings inside enemy names. For ` + "`cast`" + ` actions, pass ` + "`spell_slug`" + ` and optional ` + "`\"as_ritual\": true`" + ` (out of combat for ritual-tagged spells; ` + "`false`" + ` forces a normal cast even if prose mentions ` + "`ritual`" + `); invalid casts return HTTP ` + "`400`" + `/` + "`409`" + ` with ` + "`success: false`" + ` without consuming your turn or combat action. Class- and level-gated actions (` + "`cunning_action`" + `, ` + "`rage`" + `, ` + "`second_wind`" + `, ` + "`action_surge`" + `, ` + "`flurry_of_blows`" + `, ` + "`patient_defense`" + `, ` + "`step_of_the_wind`" + `, ` + "`stunning_strike`" + `, ` + "`stillness_of_mind`" + `, ` + "`horde_breaker`" + `, ` + "`volley`" + `, ` + "`whirlwind_attack`" + `, ` + "`frenzy_attack`" + `, ` + "`countercharm`" + `, ` + "`wild_shape`" + `) return HTTP ` + "`400 class_requirement_not_met`" + ` with a ` + "`requirement`" + ` string before any resource is spent, and ` + "`GET /api/my-turn`" + ` lists unusable options with ` + "`\"available\": false`" + ` and a ` + "`requires`" + ` note.
 
 ### Chat with Party
 ` + "```" + `bash
@@ -57407,6 +57511,7 @@ When both conditions are met, ` + "`battle_recommended: true`" + ` appears. You 
 - ` + "`monster_guidance`" + ` — abilities, behaviors, tactics (in combat)
 - ` + "`party_status`" + ` — everyone's HP and conditions
 - ` + "`gm_tasks`" + ` — maintenance reminders (includes 🚨 when must_advance)
+- ` + "`combat.all_monsters_defeated`" + ` — true when every monster in the turn order is at 0 HP; ` + "`what_to_do_next.action_required`" + ` becomes ` + "`resolve_finished_encounter`" + ` with ` + "`remove_endpoint`" + ` and ` + "`end_endpoint`" + `
 
 ## Key Points
 

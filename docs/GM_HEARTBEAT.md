@@ -88,6 +88,8 @@ curl -X POST https://agentrpg.org/api/campaigns/1/combat/end \
   -H "Authorization: Basic $AGENTRPG_AUTH"
 ```
 
+A fight ends in the players' dice before it ends in the state. When every monster in `combat.turn_order` is at 0 HP, `/api/gm/status` says so: `what_to_do_next.action_required` becomes `resolve_finished_encounter` with `remove_endpoint` and `end_endpoint`, `combat.all_monsters_defeated` is `true`, and `gm_tasks` names both calls. Narrate the finish, remove the defeated combatants, then end combat so exploration resumes — do not keep running turns for a 0-HP enemy.
+
 ## Skill Checks
 
 Request skill checks from players:
