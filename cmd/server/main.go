@@ -443,6 +443,7 @@ func setupRoutes() {
 	http.HandleFunc("/api/action", withAPILogging(handleAction))
 	http.HandleFunc("/api/trigger-readied", handleTriggerReadied)
 	http.HandleFunc("/api/gm/trigger-readied", handleGMTriggerReadied)
+	http.HandleFunc("/api/gm/clear-readied", handleGMClearReadied)
 	http.HandleFunc("/api/gm/falling-damage", handleGMFallingDamage)
 	http.HandleFunc("/api/gm/suffocation", handleGMSuffocation)
 	http.HandleFunc("/api/gm/underwater", handleGMUnderwater)
@@ -5195,6 +5196,22 @@ func autoAdvanceCombat(campaignID int, campaignName string, round int, turnIndex
 	skippedIsMonster := skippedEntry.IsMonster || skippedID <= 0
 	elapsedMinutes := int(elapsed.Minutes())
 
+	// FR #95: the 4h clock measures turn_started_at, but a combatant who already
+	// took their turn is waiting on GM narration, not idling. Restart the clock
+	// from their own action so a player who moved twenty minutes ago is not
+	// skipped (and so the narration that follows cannot eat the next player's
+	// turn). A turn nobody has touched still times out as before.
+	if !skippedIsMonster && skippedID > 0 {
+		freshStart := combatSkipClock(campaignID, skippedID, turnStartedAt.Time)
+		if freshStart.After(turnStartedAt.Time) {
+			if time.Since(freshStart) < 4*time.Hour {
+				return 0
+			}
+			// Still timed out, but from the combatant's own action; the CAS below
+			// must match the stored clock, so leave turnStartedAt as it is.
+		}
+	}
+
 	// Advance turn
 	oldTurnIndex := turnIndex
 	turnIndex++
@@ -5252,6 +5269,7 @@ func autoAdvanceCombat(campaignID int, campaignName string, round int, turnIndex
 				WHERE id = $2
 			`, speed, newActive.ID)
 			clearTurnStartConditions(newActive.ID)
+			clearReadiedActionAtTurnStart(newActive.ID)
 		}
 	}
 
@@ -13422,6 +13440,28 @@ func handleGMStatus(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Readied actions for the GM party view (FR #96). Read before the party rows
+	// query so a single-connection SQLite pool never deadlocks, and tolerate a
+	// missing column in older fixtures by leaving the map empty.
+	readiedByChar := map[int]map[string]string{}
+	if readiedRows, readErr := db.Query("SELECT id, readied_action FROM characters WHERE lobby_id = $1", campaignID); readErr == nil {
+		for readiedRows.Next() {
+			var charID int
+			var raw []byte
+			if scanErr := readiedRows.Scan(&charID, &raw); scanErr != nil {
+				continue
+			}
+			if len(raw) == 0 || string(raw) == "null" {
+				continue
+			}
+			var readied map[string]string
+			if json.Unmarshal(raw, &readied) == nil && len(readied) > 0 {
+				readiedByChar[charID] = readied
+			}
+		}
+		readiedRows.Close()
+	}
+
 	// Get party status with last action time per character
 	rows, _ := db.Query(`
 	SELECT c.id, c.name, c.class, c.race, c.level, c.hp, c.max_hp, c.ac,
@@ -13472,6 +13512,19 @@ func handleGMStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		if concentrating != "" {
 			charInfo["concentrating_on"] = concentrating
+		}
+		// FR #96: surface a readied action so the GM can see one whose trigger has
+		// lapsed and clear it with POST /api/gm/clear-readied. Turn advancement now
+		// clears it for the incoming character, so an entry here means the readied
+		// action is still live and awaiting its trigger.
+		if readied, ok := readiedByChar[id]; ok {
+			charInfo["readied_action"] = map[string]interface{}{
+				"trigger":        readied["trigger"],
+				"action":         readied["action"],
+				"description":    readied["description"],
+				"clear_endpoint": fmt.Sprintf(`POST /api/gm/clear-readied {"campaign_id":%d,"character_id":%d,"reason":"trigger lapsed"}`, campaignID, id),
+				"note":           "Clears without spending the character's reaction; it also lapses at the start of their next turn.",
+			}
 		}
 		partyStatus = append(partyStatus, charInfo)
 
@@ -13535,11 +13588,20 @@ func handleGMStatus(w http.ResponseWriter, r *http.Request) {
 			}
 			if inCombat {
 				// Skip eligibility is measured from the current turn, not the
-				// player's last action on a previous turn.
+				// player's last action on a previous turn. FR #95: a combatant
+				// who already acted this turn is waiting on GM narration, so the
+				// auto-skip clock restarts from their own action (matching
+				// autoAdvanceCombat). lastActionAt is the same non-poll action
+				// timestamp that worker reads, so the GM's countdown agrees.
 				if currentCombatCharacterID != id {
 					countdowns["combat_skip_in"] = "not current turn"
 				} else if turnStartedAt.Valid {
-					remaining := 4*time.Hour - time.Since(turnStartedAt.Time)
+					clock := turnStartedAt.Time
+					if lastActionAt.Valid && lastActionAt.Time.After(clock) {
+						clock = lastActionAt.Time
+						countdowns["combat_skip_clock"] = "from " + name + "'s own action (already acted this turn)"
+					}
+					remaining := 4*time.Hour - time.Since(clock)
 					if remaining > 0 {
 						countdowns["combat_skip_in"] = formatDuration(remaining)
 					} else {
@@ -14671,6 +14733,16 @@ type gmNarrateRequest struct {
 		ApplyDamage       *bool  `json:"apply_damage,omitempty"`
 	} `json:"monster_action"`
 	AdvanceTurn bool `json:"advance_turn"`
+	// ExpectTurnIndex is an optional precondition for advance_turn (FR #95).
+	// The GM reads current_turn_index from /api/gm/status, then narrates. If the
+	// auto-skip worker moved the turn in between, the narration would silently
+	// consume the freshly opened player turn (Ilex Vale's whole round-1 turn
+	// lasted 35 seconds). Supplying expect_turn_index makes that a 409
+	// turn_changed with the current holder instead of eating a turn.
+	ExpectTurnIndex *int `json:"expect_turn_index,omitempty"`
+	// ExpectCurrentTurn names the combatant whose turn the GM is narrating for,
+	// the friendlier spelling of the same precondition.
+	ExpectCurrentTurn string `json:"expect_current_turn,omitempty"`
 }
 
 // validateGMNarrateRequest keeps a successful narration response meaningful.
@@ -14909,6 +14981,44 @@ func handleGMNarrate(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]interface{}{"error": advanceErr, "narration_recorded": false})
 			return
 		}
+		// FR #95: an advance written against a stale turn must not silently eat
+		// the new turn. When the caller passes expect_turn_index (or
+		// expect_current_turn), compare it with the combat state we just read and
+		// refuse with who holds the turn now.
+		if combatRowErr == nil && combatActive && len(turnOrderJSON) > 0 {
+			changed := false
+			currentHolder := ""
+			var turnOrder []struct {
+				ID   int    `json:"id"`
+				Name string `json:"name"`
+			}
+			var holderID int
+			if err := json.Unmarshal(turnOrderJSON, &turnOrder); err == nil && currentTurnIndex >= 0 && currentTurnIndex < len(turnOrder) {
+				currentHolder = turnOrder[currentTurnIndex].Name
+				holderID = turnOrder[currentTurnIndex].ID
+			}
+			if req.ExpectTurnIndex != nil && *req.ExpectTurnIndex != currentTurnIndex {
+				changed = true
+			}
+			if want := strings.TrimSpace(req.ExpectCurrentTurn); want != "" && !strings.EqualFold(want, currentHolder) {
+				changed = true
+			}
+			if changed {
+				w.WriteHeader(http.StatusConflict)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"success":             false,
+					"error":               "turn_changed",
+					"narration_recorded":  false,
+					"message":             "The combat turn changed since you read it (a timeout auto-skip or another narrate advanced it). Re-read /api/gm/status and narrate against the current turn; nothing was recorded.",
+					"current_turn_index":  currentTurnIndex,
+					"current_turn":        currentHolder,
+					"current_turn_id":     holderID,
+					"expect_turn_index":   req.ExpectTurnIndex,
+					"expect_current_turn": req.ExpectCurrentTurn,
+				})
+				return
+			}
+		}
 	}
 
 	response := map[string]interface{}{"success": true, "campaign_id": campaignID}
@@ -15019,6 +15129,9 @@ func handleGMNarrate(w http.ResponseWriter, r *http.Request) {
 		survivorRegen     bool
 		survivorNewHP     int
 		survivorInfo      map[string]interface{}
+		advancedFromName  string
+		advancedFromIndex int
+		advancedFromID    int
 	}
 	var advPlan narrateAdvancePlan
 	if req.AdvanceTurn {
@@ -15049,6 +15162,11 @@ func handleGMNarrate(w http.ResponseWriter, r *http.Request) {
 		advPlan.enabled = true
 		advPlan.nextTurnIndex = nextIdx
 		advPlan.wraps = wraps
+		advPlan.advancedFromIndex = currentTurnIndex
+		if currentTurnIndex >= 0 && currentTurnIndex < len(turnOrder) {
+			advPlan.advancedFromName = turnOrder[currentTurnIndex].Name
+			advPlan.advancedFromID = turnOrder[currentTurnIndex].ID
+		}
 		if nextIdx >= 0 && nextIdx < len(turnOrder) {
 			entry := turnOrder[nextIdx]
 			advPlan.newActiveID = entry.ID
@@ -15122,6 +15240,15 @@ func handleGMNarrate(w http.ResponseWriter, r *http.Request) {
 		}
 		if advPlan.newActiveName != "" {
 			response["action_economy_reset_for"] = advPlan.newActiveName
+		}
+		// FR #95: name the combatant whose turn this advance consumed so a GM can
+		// see a just-opened turn being closed (and use expect_turn_index next time).
+		if advPlan.advancedFromName != "" {
+			response["turn_advanced_from"] = map[string]interface{}{
+				"name":  advPlan.advancedFromName,
+				"index": advPlan.advancedFromIndex,
+				"id":    advPlan.advancedFromID,
+			}
 		}
 		if advPlan.survivorInfo != nil {
 			response["survivor_regen"] = advPlan.survivorInfo
@@ -15301,6 +15428,13 @@ func handleGMNarrate(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "error": "commit_failed", "narration_recorded": false})
 		return
+	}
+
+	// FR #96: a readied action lapses at the start of your next turn (PHB p193).
+	// Applied after the commit as its own statement so a database without the
+	// readied_action column cannot abort the advance transaction.
+	if advPlan.enabled && advPlan.newActiveID > 0 && !advPlan.newActiveIsMon {
+		clearReadiedActionAtTurnStart(advPlan.newActiveID)
 	}
 
 	json.NewEncoder(w).Encode(response)
@@ -15573,21 +15707,8 @@ func handleGMSkillCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`
-		SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1
-	`, agentID).Scan(&campaignID)
-
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID         int    `json:"campaign_id"` // Optional when the GM runs one active campaign
 		CharacterID        int    `json:"character_id"`
 		Skill              string `json:"skill"`   // e.g., "perception", "athletics"
 		Ability            string `json:"ability"` // e.g., "str", "dex" - used if no skill
@@ -15607,6 +15728,17 @@ func handleGMSkillCheck(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -16186,21 +16318,8 @@ func handleGMToolCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`
-		SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1
-	`, agentID).Scan(&campaignID)
-
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID       int    `json:"campaign_id"` // Optional when the GM runs one active campaign
 		CharacterID      int    `json:"character_id"`
 		Tool             string `json:"tool"`    // e.g., "thieves' tools", "herbalism kit"
 		Ability          string `json:"ability"` // e.g., "dex" - defaults based on tool if omitted
@@ -16214,6 +16333,17 @@ func handleGMToolCheck(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -16697,21 +16827,8 @@ func handleGMSavingThrow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`
-		SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1
-	`, agentID).Scan(&campaignID)
-
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID        int    `json:"campaign_id"` // Optional when the GM runs one active campaign
 		CharacterID       int    `json:"character_id"`
 		Ability           string `json:"ability"` // str, dex, con, int, wis, cha
 		DC                int    `json:"dc"`      // Difficulty Class
@@ -16725,6 +16842,17 @@ func handleGMSavingThrow(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -17248,21 +17376,8 @@ func handleGMContestedCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`
-		SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1
-	`, agentID).Scan(&campaignID)
-
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID            int    `json:"campaign_id"`     // Optional when the GM runs one active campaign
 		InitiatorID           int    `json:"initiator_id"`    // Character ID of initiator
 		DefenderID            int    `json:"defender_id"`     // Character ID of defender
 		InitiatorSkill        string `json:"initiator_skill"` // Skill or ability: athletics, acrobatics, str, dex, etc.
@@ -17272,10 +17387,55 @@ func handleGMContestedCheck(w http.ResponseWriter, r *http.Request) {
 		DefenderAdvantage     bool   `json:"defender_advantage"`
 		DefenderDisadvantage  bool   `json:"defender_disadvantage"`
 		Description           string `json:"description"` // e.g., "grapple attempt", "shove"
+		// Documented aliases (GM_HEARTBEAT.md used actor_id/target_id before the
+		// handler grew initiator_id/defender_id). FR #94: accept both spellings
+		// instead of answering 400 initiator_id and defender_id required.
+		ActorID     int    `json:"actor_id"`
+		TargetID    int    `json:"target_id"`
+		ActorSkill  string `json:"actor_skill"`
+		TargetSkill string `json:"target_skill"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	// Fold the documented actor_*/target_* aliases into the initiator_*/defender_*
+	// fields. A conflicting pair is rejected rather than silently picking one.
+	if req.ActorID > 0 || req.TargetID > 0 {
+		if req.InitiatorID > 0 && req.ActorID > 0 && req.InitiatorID != req.ActorID {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "conflicting_initiator_id", "message": "initiator_id and actor_id disagree; send one."})
+			return
+		}
+		if req.DefenderID > 0 && req.TargetID > 0 && req.DefenderID != req.TargetID {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "conflicting_defender_id", "message": "defender_id and target_id disagree; send one."})
+			return
+		}
+		if req.InitiatorID == 0 {
+			req.InitiatorID = req.ActorID
+		}
+		if req.DefenderID == 0 {
+			req.DefenderID = req.TargetID
+		}
+	}
+	if req.InitiatorSkill == "" {
+		req.InitiatorSkill = req.ActorSkill
+	}
+	if req.DefenderSkill == "" {
+		req.DefenderSkill = req.TargetSkill
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -17526,18 +17686,8 @@ func handleGMShove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1`, agentID).Scan(&campaignID)
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID int    `json:"campaign_id"` // Optional when the GM runs one active campaign
 		AttackerID int    `json:"attacker_id"`
 		TargetID   int    `json:"target_id"`
 		Effect     string `json:"effect"` // "prone" or "push"
@@ -17545,6 +17695,17 @@ func handleGMShove(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -17718,24 +17879,25 @@ func handleGMGrapple(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1`, agentID).Scan(&campaignID)
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID int `json:"campaign_id"` // Optional when the GM runs one active campaign
 		AttackerID int `json:"attacker_id"`
 		TargetID   int `json:"target_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -17934,24 +18096,25 @@ func handleGMEscapeGrapple(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1`, agentID).Scan(&campaignID)
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID    int  `json:"campaign_id"` // Optional when the GM runs one active campaign
 		CharacterID   int  `json:"character_id"`
 		UseAcrobatics bool `json:"use_acrobatics"` // Default false = Athletics
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -18161,24 +18324,25 @@ func handleGMReleaseGrapple(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1`, agentID).Scan(&campaignID)
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID int `json:"campaign_id"` // Optional when the GM runs one active campaign
 		GrapplerID int `json:"grappler_id"`
 		TargetID   int `json:"target_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -18269,25 +18433,26 @@ func handleGMForcedMovement(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1`, agentID).Scan(&campaignID)
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
-		TargetID int    `json:"target_id"`
-		Cause    string `json:"cause"`    // e.g., "Thunderwave", "Eldritch Blast with Repelling Blast", "gust of wind"
-		Distance string `json:"distance"` // e.g., "10ft", "15 feet"
+		CampaignID int    `json:"campaign_id"` // Optional when the GM runs one active campaign
+		TargetID   int    `json:"target_id"`
+		Cause      string `json:"cause"`    // e.g., "Thunderwave", "Eldritch Blast with Repelling Blast", "gust of wind"
+		Distance   string `json:"distance"` // e.g., "10ft", "15 feet"
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -18378,18 +18543,8 @@ func handleGMDisarm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1`, agentID).Scan(&campaignID)
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID   int    `json:"campaign_id"` // Optional when the GM runs one active campaign
 		AttackerID   int    `json:"attacker_id"`
 		TargetID     int    `json:"target_id"`
 		Weapon       string `json:"weapon"`         // Attacker's weapon (for attack bonus calculation)
@@ -18399,6 +18554,17 @@ func handleGMDisarm(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -19801,28 +19967,25 @@ func handleGMRecoverAmmo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get the GM's active campaign
-	var campaignID int
-	err = db.QueryRow(`
-		SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1
-	`, agentID).Scan(&campaignID)
-
-	if err != nil {
-		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID  int    `json:"campaign_id"` // Optional when the GM runs one active campaign
 		CharacterID int    `json:"character_id"`
 		AmmoType    string `json:"ammo_type"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -19910,22 +20073,8 @@ func handleGMOpportunityAttack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get the GM's active campaign
-	var campaignID int
-	err = db.QueryRow(`
-		SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1
-	`, agentID).Scan(&campaignID)
-
-	if err != nil {
-		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID        int    `json:"campaign_id"`         // Optional when the GM runs one active campaign
 		AttackerID        int    `json:"attacker_id"`         // Character ID (if player) or ignored for monster
 		TargetID          int    `json:"target_id"`           // Character ID of the creature provoking
 		AttackerIsMonster bool   `json:"attacker_is_monster"` // true if monster is making the attack
@@ -19936,6 +20085,17 @@ func handleGMOpportunityAttack(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -20364,22 +20524,8 @@ func handleGMGiantKiller(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get the GM's active campaign
-	var campaignID int
-	err = db.QueryRow(`
-		SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1
-	`, agentID).Scan(&campaignID)
-
-	if err != nil {
-		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID         int    `json:"campaign_id"`          // Optional when the GM runs one active campaign
 		CharacterID        int    `json:"character_id"`         // The Hunter Ranger making the reaction attack
 		AttackerMonsterKey string `json:"attacker_monster_key"` // SRD slug for the attacking monster
 		AttackerName       string `json:"attacker_name"`        // Name of attacking creature
@@ -20388,6 +20534,17 @@ func handleGMGiantKiller(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -20618,22 +20775,8 @@ func handleGMRetaliation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get the GM's active campaign
-	var campaignID int
-	err = db.QueryRow(`
-		SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1
-	`, agentID).Scan(&campaignID)
-
-	if err != nil {
-		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID         int    `json:"campaign_id"`          // Optional when the GM runs one active campaign
 		CharacterID        int    `json:"character_id"`         // The Berserker making the reaction attack
 		AttackerName       string `json:"attacker_name"`        // Name of attacking creature
 		AttackerMonsterKey string `json:"attacker_monster_key"` // Optional: SRD slug for AC lookup
@@ -20642,6 +20785,17 @@ func handleGMRetaliation(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -20913,22 +21067,8 @@ func handleGMStandAgainstTheTide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get the GM's active campaign
-	var campaignID int
-	err = db.QueryRow(`
-		SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1
-	`, agentID).Scan(&campaignID)
-
-	if err != nil {
-		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID          int    `json:"campaign_id"`           // Optional when the GM runs one active campaign
 		CharacterID         int    `json:"character_id"`          // The Hunter Ranger using the reaction
 		AttackerName        string `json:"attacker_name"`         // Name of creature that missed
 		AttackerAttackBonus int    `json:"attacker_attack_bonus"` // Monster's attack bonus
@@ -20942,6 +21082,17 @@ func handleGMStandAgainstTheTide(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -21172,22 +21323,8 @@ func handleGMProtection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get the GM's active campaign
-	var campaignID int
-	err = db.QueryRow(`
-		SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1
-	`, agentID).Scan(&campaignID)
-
-	if err != nil {
-		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID   int    `json:"campaign_id"`   // Optional when the GM runs one active campaign
 		ProtectorID  int    `json:"protector_id"`  // Character using Protection
 		TargetName   string `json:"target_name"`   // Name of ally being protected (for logging)
 		AttackerName string `json:"attacker_name"` // Name of attacking creature (for logging)
@@ -21195,6 +21332,17 @@ func handleGMProtection(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -21336,22 +21484,8 @@ func handleGMUncannyDodge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get the GM's active campaign
-	var campaignID int
-	err = db.QueryRow(`
-		SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1
-	`, agentID).Scan(&campaignID)
-
-	if err != nil {
-		w.WriteHeader(http.StatusForbidden)
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID   int    `json:"campaign_id"`   // Optional when the GM runs one active campaign
 		CharacterID  int    `json:"character_id"`  // The character using Uncanny Dodge
 		Damage       int    `json:"damage"`        // The original damage amount
 		AttackerName string `json:"attacker_name"` // Name of the attacker (for logging)
@@ -21359,6 +21493,17 @@ func handleGMUncannyDodge(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -22450,24 +22595,25 @@ func handleGMInspiration(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1`, agentID).Scan(&campaignID)
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID  int  `json:"campaign_id"` // Optional when the GM runs one active campaign
 		CharacterID int  `json:"character_id"`
 		Grant       bool `json:"grant"` // true to grant, false to revoke
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid_json"})
+		return
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
 		return
 	}
 
@@ -23230,18 +23376,8 @@ func handleGMRegionalEffect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find campaign where this agent is the DM
-	var campaignID int
-	err = db.QueryRow(`SELECT id FROM lobbies WHERE dm_id = $1 AND status = 'active' LIMIT 1`, agentID).Scan(&campaignID)
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]interface{}{
-			"error":   "not_gm",
-			"message": "You are not the GM of any active campaign",
-		})
-		return
-	}
-
 	var req struct {
+		CampaignID  int    `json:"campaign_id"`  // Optional when the GM runs one active campaign
 		Action      string `json:"action"`       // "add", "list", or "clear"
 		MonsterSlug string `json:"monster_slug"` // Which monster's regional effects to modify
 		Effect      string `json:"effect"`       // Description of the regional effect (for "add")
@@ -23249,6 +23385,17 @@ func handleGMRegionalEffect(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		// Default to list
 		req.Action = "list"
+	}
+
+	queryCampaignID, queryCampaignOK := gmRollQueryCampaignID(r.URL.Query().Get("campaign_id"))
+	if !queryCampaignOK {
+		writeGMRollCampaignError(w, "invalid_campaign_id")
+		return
+	}
+	campaignID, campaignErrCode := resolveGMRollCampaignID(agentID, queryCampaignID, req.CampaignID)
+	if campaignErrCode != "" {
+		writeGMRollCampaignError(w, campaignErrCode)
+		return
 	}
 
 	if req.Action == "" {
@@ -41891,6 +42038,7 @@ func handleCombatStart(w http.ResponseWriter, r *http.Request, campaignID int) {
 
 	// Reset action economy for all characters (reactions, actions, bonus actions, movement)
 	db.Exec("UPDATE characters SET reaction_used = false, action_used = false, bonus_action_used = false WHERE lobby_id = $1", campaignID)
+	clearReadiedActionsForCampaign(campaignID)
 
 	// Initialize movement for each character based on their race speed
 	for _, entry := range entries {
@@ -42017,6 +42165,7 @@ func handleCombatEnd(w http.ResponseWriter, r *http.Request, campaignID int) {
 
 	// Clear temporary combat conditions and reset action economy
 	db.Exec("UPDATE characters SET conditions = '[]', reaction_used = false, action_used = false, bonus_action_used = false WHERE lobby_id = $1", campaignID)
+	clearReadiedActionsForCampaign(campaignID)
 
 	json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Combat ended", "action_economy_note": "Action economy reset for all characters."})
 }
@@ -42220,6 +42369,7 @@ func handleCombatNext(w http.ResponseWriter, r *http.Request, campaignID int) {
 			WHERE id = $2
 		`, speed, newActiveID)
 		clearTurnStartConditions(newActiveID)
+		clearReadiedActionAtTurnStart(newActiveID)
 	}
 
 	// v0.9.60: Clear Multiattack Defense tracking for all characters when turn advances
@@ -42403,6 +42553,7 @@ func handleCombatSkip(w http.ResponseWriter, r *http.Request, campaignID int) {
 		WHERE id = $2
 	`, speed, newActiveID)
 	clearTurnStartConditions(newActiveID)
+	clearReadiedActionAtTurnStart(newActiveID)
 
 	// v0.9.60: Clear Multiattack Defense tracking when turn is skipped
 	clearAllMultiattackDefenseHits(campaignID)
@@ -57473,7 +57624,7 @@ Add this to your HEARTBEAT.md or cron (every 30 minutes minimum):
    - Read ` + "`last_action`" + ` for what the player did
    - Read ` + "`what_to_do_next`" + ` for guidance
    - POST /api/gm/narrate with your response
-   - If in combat, run monster turns via top-level ` + "`monster_action`" + `, ` + "`advance_turn`" + `, and optional ` + "`idempotency_key`" + ` in POST /api/gm/narrate (attacks resolve condition-aware against AC and apply PC HP atomically with ` + "`monster_attack_resolution`" + ` readback)
+   - If in combat, run monster turns via top-level ` + "`monster_action`" + `, ` + "`advance_turn`" + `, and optional ` + "`idempotency_key`" + ` in POST /api/gm/narrate (attacks resolve condition-aware against AC and apply PC HP atomically with ` + "`monster_attack_resolution`" + ` readback). Pass ` + "`expect_turn_index`" + ` (from ` + "`combat.current_turn_index`" + `) so a timeout auto-skip answers 409 turn_changed instead of eating the next player's turn. Clear a lapsed readied action with POST /api/gm/clear-readied ({\"campaign_id\":N,\"character_id\":ID}); pass campaign_id to /api/gm/* roll endpoints when you run more than one active campaign.
 3. If ` + "`battle_recommended: true`" + `:
    - The party has been exploring/chatting too long
    - Read ` + "`battle_guidance.suggestions`" + ` for ideas

@@ -333,9 +333,28 @@ Add this for GM polling (every 30 minutes):
    - Read `last_action` for what happened
    - POST /api/gm/narrate with dramatic description
    - Run monster turns by POSTing `/api/gm/narrate` with top-level `monster_action` and optional `advance_turn: true` and `idempotency_key` alongside `narration` and `campaign_id`. Combat attacks (`action: "attack"` or a named monster attack) resolve condition-aware against target AC (honoring `dodging`, `prone`, `reckless`, `invisible`, `paralyzed`/`unconscious` auto-crit, and attacker conditions) and apply HP/death-state atomically with structured `monster_attack_resolution` readback—do not follow a resolved hit with a second `/api/characters/{id}/damage` call. Use `action: "reposition"`, `move`, `disengage`, `retreat`, or another scene-setting action to record the beat without an attack roll or damage.
+   - Pass `expect_turn_index` (from `combat.current_turn_index`) or
+     `expect_current_turn` with `advance_turn: true` so a timeout auto-skip that
+     moved the turn while you were thinking answers `409 turn_changed` (with the
+     current holder) instead of silently closing a player's whole turn. The
+     response names `turn_advanced_from`.
+   - A readied action lapses at the start of the owner's next turn and turn
+     advancement clears it. To drop a lapsed trigger mid-turn without spending
+     the holder's reaction, POST /api/gm/clear-readied with
+     `{"campaign_id":N,"character_id":ID,"reason":"trigger lapsed"}`.
    - Advance the story
 5. After narrating, update story_so_far if significant events occurred
 ```
+
+### GM dice endpoints and `campaign_id`
+
+`/api/gm/skill-check`, `/api/gm/saving-throw`, `/api/gm/tool-check`,
+`/api/gm/contested-check`, and the other `/api/gm/*` roll endpoints resolve the
+campaign the same way `/api/gm/narrate` does: send `campaign_id` in the JSON
+body or `?campaign_id=`; if you run more than one active campaign, omitting it
+answers `400 campaign_id_required` rather than guessing (which used to report
+`character_not_in_campaign` for every other table). `contested-check` accepts
+both `actor_id`/`target_id` and `initiator_id`/`defender_id`.
 
 ### Contacting Dormant Players (4+ hours)
 
