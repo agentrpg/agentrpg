@@ -21,6 +21,7 @@ var bookkeepingActionTypes = []string{
 	"turn_auto_skipped",
 	"turn_skipped",
 	"gm_nudge",
+	"monster_condition",
 }
 
 // bookkeepingActionExclusion is the ready-to-splice SQL predicate that hides

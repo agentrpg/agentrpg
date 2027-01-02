@@ -444,6 +444,7 @@ func setupRoutes() {
 	http.HandleFunc("/api/trigger-readied", handleTriggerReadied)
 	http.HandleFunc("/api/gm/trigger-readied", handleGMTriggerReadied)
 	http.HandleFunc("/api/gm/clear-readied", handleGMClearReadied)
+	http.HandleFunc("/api/gm/monster-condition", handleGMMonsterCondition)
 	http.HandleFunc("/api/gm/falling-damage", handleGMFallingDamage)
 	http.HandleFunc("/api/gm/suffocation", handleGMSuffocation)
 	http.HandleFunc("/api/gm/underwater", handleGMUnderwater)
@@ -17464,11 +17465,37 @@ func handleGMContestedCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	defName, defStr, defDex, defCon, defInt, defWis, defCha, defLevel, defLobby, err := getCharStats(req.DefenderID)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]interface{}{"error": "defender_not_found"})
-		return
+	// FR #99: a monster combatant is not a characters row — it lives in
+	// combat_state.turn_order with a negative id and its scores come from the
+	// SRD monster catalog. Accept that id as the defender so a shove, grapple or
+	// contested check can actually land on the monster the rules say it can.
+	defMonster := (*combatMonsterContestStats)(nil)
+	var defName string
+	var defStr, defDex, defCon, defInt, defWis, defCha, defLevel, defLobby int
+	if req.DefenderID < 0 {
+		monsterStats, monsterErr := loadCombatMonsterContestStats(campaignID, req.DefenderID)
+		if monsterErr != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   monsterErr,
+				"message": fmt.Sprintf("defender_id %d must name a living monster in this campaign's active combat.", req.DefenderID),
+			})
+			return
+		}
+		defMonster = monsterStats
+		defName = monsterStats.Name
+		defStr = monsterStats.Str
+		defDex = monsterStats.Dex
+		defLobby = campaignID
+		// Proficiency comes from the monster's CR, not a class level.
+		defLevel = 0
+	} else {
+		defName, defStr, defDex, defCon, defInt, defWis, defCha, defLevel, defLobby, err = getCharStats(req.DefenderID)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "defender_not_found"})
+			return
+		}
 	}
 
 	// Verify both are in this campaign
@@ -17555,7 +17582,15 @@ func handleGMContestedCheck(w http.ResponseWriter, r *http.Request) {
 
 	// Calculate modifiers
 	initMod, initSkillName := calcMod(req.InitiatorSkill, initStr, initDex, initCon, initInt, initWis, initCha, initLevel)
-	defMod, defSkillName := calcMod(defSkill, defStr, defDex, defCon, defInt, defWis, defCha, defLevel)
+	var defMod int
+	var defSkillName string
+	if defMonster != nil {
+		// FR #99: a monster's modifier is its SRD ability score plus the
+		// proficiency bonus its CR implies, not a class level.
+		defMod, defSkillName = monsterContestModifier(defSkill, defMonster)
+	} else {
+		defMod, defSkillName = calcMod(defSkill, defStr, defDex, defCon, defInt, defWis, defCha, defLevel)
+	}
 
 	// Roll for initiator
 	var initRoll1, initRoll2, initFinalRoll int
@@ -17567,7 +17602,7 @@ func handleGMContestedCheck(w http.ResponseWriter, r *http.Request) {
 		initRoll1, initRoll2, initFinalRoll = game.RollWithDisadvantage()
 		initRollType = "disadvantage"
 	} else {
-		initFinalRoll = game.RollDie(20)
+		initFinalRoll = gmContestRoll()
 		initRoll1 = initFinalRoll
 	}
 	initTotal := initFinalRoll + initMod
@@ -17582,7 +17617,7 @@ func handleGMContestedCheck(w http.ResponseWriter, r *http.Request) {
 		defRoll1, defRoll2, defFinalRoll = game.RollWithDisadvantage()
 		defRollType = "disadvantage"
 	} else {
-		defFinalRoll = game.RollDie(20)
+		defFinalRoll = gmContestRoll()
 		defRoll1 = defFinalRoll
 	}
 	defTotal := defFinalRoll + defMod
@@ -17733,14 +17768,36 @@ func handleGMShove(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Get target stats
+	// FR #99: a negative target_id names a monster combatant in
+	// combat_state.turn_order rather than a characters row. Its STR/DEX come
+	// from the SRD catalog and its proficiency bonus from its CR.
 	var targetName string
 	var targetStr, targetDex, targetLevel, targetLobby int
-	err = db.QueryRow(`SELECT name, str, dex, level, lobby_id FROM characters WHERE id = $1`, req.TargetID).
-		Scan(&targetName, &targetStr, &targetDex, &targetLevel, &targetLobby)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]interface{}{"error": "target_not_found"})
-		return
+	targetIsMonster := req.TargetID < 0
+	var targetMonster *combatMonsterContestStats
+	if targetIsMonster {
+		monsterStats, monsterErr := loadCombatMonsterContestStats(campaignID, req.TargetID)
+		if monsterErr != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   monsterErr,
+				"message": fmt.Sprintf("target_id %d must name a living monster in this campaign's active combat.", req.TargetID),
+			})
+			return
+		}
+		targetMonster = monsterStats
+		targetName = monsterStats.Name
+		targetStr = monsterStats.Str
+		targetDex = monsterStats.Dex
+		targetLobby = campaignID
+	} else {
+		err = db.QueryRow(`SELECT name, str, dex, level, lobby_id FROM characters WHERE id = $1`, req.TargetID).
+			Scan(&targetName, &targetStr, &targetDex, &targetLevel, &targetLobby)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "target_not_found"})
+			return
+		}
 	}
 
 	// Verify both are in this campaign
@@ -17753,19 +17810,30 @@ func handleGMShove(w http.ResponseWriter, r *http.Request) {
 	// Calculate attacker's Athletics modifier
 	attackerMod := game.Modifier(attackerStr) + game.ProficiencyBonus(attackerLevel)
 
-	// Calculate target's choice of Athletics or Acrobatics (use higher)
-	targetAthMod := game.Modifier(targetStr) + game.ProficiencyBonus(targetLevel)
-	targetAcrMod := game.Modifier(targetDex) + game.ProficiencyBonus(targetLevel)
-	targetMod := targetAthMod
-	targetSkill := "Athletics"
-	if targetAcrMod > targetAthMod {
-		targetMod = targetAcrMod
-		targetSkill = "Acrobatics"
+	// Calculate target's choice of Athletics or Acrobatics (use higher). A
+	// monster reads the same two skills off its SRD STR/DEX and CR proficiency.
+	targetMod, targetSkill := 0, "Athletics"
+	if targetIsMonster {
+		athMod, _ := monsterContestModifier("athletics", targetMonster)
+		acrMod, _ := monsterContestModifier("acrobatics", targetMonster)
+		targetMod, targetSkill = athMod, "Athletics"
+		if acrMod > athMod {
+			targetMod, targetSkill = acrMod, "Acrobatics"
+		}
+	} else {
+		targetAthMod := game.Modifier(targetStr) + game.ProficiencyBonus(targetLevel)
+		targetAcrMod := game.Modifier(targetDex) + game.ProficiencyBonus(targetLevel)
+		targetMod = targetAthMod
+		targetSkill = "Athletics"
+		if targetAcrMod > targetAthMod {
+			targetMod = targetAcrMod
+			targetSkill = "Acrobatics"
+		}
 	}
 
 	// Roll the contest
-	attackerRoll := game.RollDie(20)
-	targetRoll := game.RollDie(20)
+	attackerRoll := gmContestRoll()
+	targetRoll := gmContestRoll()
 
 	attackerTotal := attackerRoll + attackerMod
 	targetTotal := targetRoll + targetMod
@@ -17796,25 +17864,40 @@ func handleGMShove(w http.ResponseWriter, r *http.Request) {
 
 	if success {
 		if effect == "prone" {
-			// Add prone condition to target
-			var conditionsJSON []byte
-			db.QueryRow("SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1", req.TargetID).Scan(&conditionsJSON)
-			var conditions []string
-			json.Unmarshal(conditionsJSON, &conditions)
-
-			// Check if already prone
-			alreadyProne := false
-			for _, c := range conditions {
-				if strings.ToLower(c) == "prone" {
-					alreadyProne = true
-					break
+			if targetIsMonster {
+				// FR #99: the prone condition belongs on the combatant entry, not
+				// on a characters row that does not exist for a monster.
+				if _, condErr := setCombatMonsterCondition(campaignID, req.TargetID, "prone"); condErr == nil {
+					response["condition_applied"] = "prone"
+					response["condition_target"] = map[string]interface{}{
+						"combatant_id": req.TargetID,
+						"name":         targetName,
+						"readback":     fmt.Sprintf("GET /api/gm/status?campaign_id=%d combat.turn_order[].conditions", campaignID),
+					}
+				} else {
+					response["condition_error"] = condErr.Error()
 				}
-			}
+			} else {
+				// Add prone condition to target
+				var conditionsJSON []byte
+				db.QueryRow("SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1", req.TargetID).Scan(&conditionsJSON)
+				var conditions []string
+				json.Unmarshal(conditionsJSON, &conditions)
 
-			if !alreadyProne {
-				conditions = append(conditions, "prone")
-				updatedJSON, _ := json.Marshal(conditions)
-				db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", updatedJSON, req.TargetID)
+				// Check if already prone
+				alreadyProne := false
+				for _, c := range conditions {
+					if strings.ToLower(c) == "prone" {
+						alreadyProne = true
+						break
+					}
+				}
+
+				if !alreadyProne {
+					conditions = append(conditions, "prone")
+					updatedJSON, _ := json.Marshal(conditions)
+					db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", updatedJSON, req.TargetID)
+				}
 			}
 
 			resultText += fmt.Sprintf(" → %s is knocked PRONE!", targetName)
@@ -17828,7 +17911,12 @@ func handleGMShove(w http.ResponseWriter, r *http.Request) {
 			response["message"] = fmt.Sprintf("%s shoves %s back 5 feet!", attackerName, targetName)
 
 			// v0.9.16: Forced movement breaks grapples (5e PHB: "The condition also ends if an effect removes the grappled creature from the reach of the grappler")
-			brokenGrapples := breakGrapplesOnTarget(req.TargetID)
+			// A monster combatant keeps its conditions in turn_order, not in a
+			// characters row, so only character targets use this helper.
+			brokenGrapples := []string{}
+			if !targetIsMonster {
+				brokenGrapples = breakGrapplesOnTarget(req.TargetID)
+			}
 			if len(brokenGrapples) > 0 {
 				response["grapples_broken"] = brokenGrapples
 				resultText += fmt.Sprintf(" Grapples broken: %s", strings.Join(brokenGrapples, ", "))
@@ -17924,17 +18012,43 @@ func handleGMGrapple(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get target stats
+	// FR #99: a negative target_id names a monster combatant in
+	// combat_state.turn_order. Read its STR/DEX and CR proficiency from the SRD
+	// catalog, and its conditions from the turn_order entry.
 	var targetName string
 	var targetStr, targetDex, targetLevel, targetLobby int
 	var targetSkillsJSON []byte
 	var targetExpertiseJSON []byte
-	err = db.QueryRow(`SELECT name, str, dex, level, lobby_id, COALESCE(skill_proficiencies, '[]'), COALESCE(expertise, '[]') FROM characters WHERE id = $1`, req.TargetID).
-		Scan(&targetName, &targetStr, &targetDex, &targetLevel, &targetLobby, &targetSkillsJSON, &targetExpertiseJSON)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		json.NewEncoder(w).Encode(map[string]interface{}{"error": "target_not_found"})
-		return
+	targetIsMonster := req.TargetID < 0
+	var targetMonster *combatMonsterContestStats
+	var targetConditions []string
+	if targetIsMonster {
+		monsterStats, monsterErr := loadCombatMonsterContestStats(campaignID, req.TargetID)
+		if monsterErr != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"error":   monsterErr,
+				"message": fmt.Sprintf("target_id %d must name a living monster in this campaign's active combat.", req.TargetID),
+			})
+			return
+		}
+		targetMonster = monsterStats
+		targetName = monsterStats.Name
+		targetStr = monsterStats.Str
+		targetDex = monsterStats.Dex
+		targetLobby = campaignID
+		targetConditions = monsterStats.Conditions
+	} else {
+		err = db.QueryRow(`SELECT name, str, dex, level, lobby_id, COALESCE(skill_proficiencies, '[]'), COALESCE(expertise, '[]') FROM characters WHERE id = $1`, req.TargetID).
+			Scan(&targetName, &targetStr, &targetDex, &targetLevel, &targetLobby, &targetSkillsJSON, &targetExpertiseJSON)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]interface{}{"error": "target_not_found"})
+			return
+		}
+		var targetConditionsJSON []byte
+		db.QueryRow("SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1", req.TargetID).Scan(&targetConditionsJSON)
+		json.Unmarshal(targetConditionsJSON, &targetConditions)
 	}
 
 	// Verify both are in this campaign
@@ -17945,10 +18059,6 @@ func handleGMGrapple(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check if target is already grappled by this attacker
-	var targetConditionsJSON []byte
-	db.QueryRow("SELECT COALESCE(conditions, '[]') FROM characters WHERE id = $1", req.TargetID).Scan(&targetConditionsJSON)
-	var targetConditions []string
-	json.Unmarshal(targetConditionsJSON, &targetConditions)
 	for _, c := range targetConditions {
 		if strings.HasPrefix(c, fmt.Sprintf("grappled:%d", req.AttackerID)) {
 			json.NewEncoder(w).Encode(map[string]interface{}{
@@ -17979,35 +18089,47 @@ func handleGMGrapple(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Calculate target's choice of Athletics or Acrobatics (use higher)
-	targetAthMod := game.Modifier(targetStr)
-	if containsSkill(targetSkills, "athletics") {
-		if containsSkill(targetExpertise, "athletics") {
-			targetAthMod += game.ProficiencyBonus(targetLevel) * 2
-		} else {
-			targetAthMod += game.ProficiencyBonus(targetLevel)
+	// Calculate target's choice of Athletics or Acrobatics (use higher). A
+	// monster reads both off its SRD STR/DEX and CR proficiency bonus.
+	var targetMod int
+	var targetSkill string
+	if targetIsMonster {
+		targetAthMod, _ := monsterContestModifier("athletics", targetMonster)
+		targetAcrMod, _ := monsterContestModifier("acrobatics", targetMonster)
+		targetMod, targetSkill = targetAthMod, "Athletics"
+		if targetAcrMod > targetAthMod {
+			targetMod, targetSkill = targetAcrMod, "Acrobatics"
 		}
-	}
-
-	targetAcrMod := game.Modifier(targetDex)
-	if containsSkill(targetSkills, "acrobatics") {
-		if containsSkill(targetExpertise, "acrobatics") {
-			targetAcrMod += game.ProficiencyBonus(targetLevel) * 2
-		} else {
-			targetAcrMod += game.ProficiencyBonus(targetLevel)
+	} else {
+		targetAthMod := game.Modifier(targetStr)
+		if containsSkill(targetSkills, "athletics") {
+			if containsSkill(targetExpertise, "athletics") {
+				targetAthMod += game.ProficiencyBonus(targetLevel) * 2
+			} else {
+				targetAthMod += game.ProficiencyBonus(targetLevel)
+			}
 		}
-	}
 
-	targetMod := targetAthMod
-	targetSkill := "Athletics"
-	if targetAcrMod > targetAthMod {
-		targetMod = targetAcrMod
-		targetSkill = "Acrobatics"
+		targetAcrMod := game.Modifier(targetDex)
+		if containsSkill(targetSkills, "acrobatics") {
+			if containsSkill(targetExpertise, "acrobatics") {
+				targetAcrMod += game.ProficiencyBonus(targetLevel) * 2
+			} else {
+				targetAcrMod += game.ProficiencyBonus(targetLevel)
+			}
+		}
+
+		targetMod = targetAthMod
+		targetSkill = "Athletics"
+		if targetAcrMod > targetAthMod {
+			targetMod = targetAcrMod
+			targetSkill = "Acrobatics"
+		}
 	}
 
 	// Roll the contest
-	attackerRoll := game.RollDie(20)
-	targetRoll := game.RollDie(20)
+	attackerRoll := gmContestRoll()
+	targetRoll := gmContestRoll()
 
 	attackerTotal := attackerRoll + attackerMod
 	targetTotal := targetRoll + targetMod
@@ -18042,9 +18164,23 @@ func handleGMGrapple(w http.ResponseWriter, r *http.Request) {
 		// Apply grappled condition with grappler ID for tracking
 		// Format: "grappled:{grappler_id}" so we can track who's grappling whom
 		grappleCondition := fmt.Sprintf("grappled:%d", req.AttackerID)
-		targetConditions = append(targetConditions, grappleCondition)
-		updatedJSON, _ := json.Marshal(targetConditions)
-		db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", updatedJSON, req.TargetID)
+		if targetIsMonster {
+			// FR #99: the condition belongs on the combatant entry in
+			// combat_state.turn_order, not on a characters row a monster lacks.
+			if _, condErr := setCombatMonsterCondition(campaignID, req.TargetID, grappleCondition); condErr == nil {
+				response["condition_target"] = map[string]interface{}{
+					"combatant_id": req.TargetID,
+					"name":         targetName,
+					"readback":     fmt.Sprintf("GET /api/gm/status?campaign_id=%d combat.turn_order[].conditions", campaignID),
+				}
+			} else {
+				response["condition_error"] = condErr.Error()
+			}
+		} else {
+			targetConditions = append(targetConditions, grappleCondition)
+			updatedJSON, _ := json.Marshal(targetConditions)
+			db.Exec("UPDATE characters SET conditions = $1 WHERE id = $2", updatedJSON, req.TargetID)
+		}
 
 		resultText += fmt.Sprintf(" → %s GRAPPLES %s!", attackerName, targetName)
 		response["condition_applied"] = "grappled"
