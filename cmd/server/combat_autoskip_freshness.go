@@ -24,7 +24,7 @@ func latestCombatantActionSince(campaignID, charID int, since time.Time) (time.T
 		FROM actions
 		WHERE lobby_id = $1
 		  AND character_id = $2
-		  AND action_type NOT IN ('poll', 'joined', 'following', 'turn_auto_skipped')
+		  AND action_type `+bookkeepingActionExclusion+`
 		  AND created_at >= $3
 		ORDER BY created_at DESC, id DESC
 		LIMIT 1

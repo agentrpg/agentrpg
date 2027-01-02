@@ -125,7 +125,7 @@ func shouldPauseAutoAdvanceCombat(campaignID, combatantCount int) bool {
 		SELECT COALESCE(action_type, '')
 		FROM actions
 		WHERE lobby_id = $1
-		  AND action_type NOT IN ('poll', 'joined', 'following')
+		  AND action_type `+autoSkipActionExclusion+`
 		ORDER BY created_at DESC, id DESC
 		LIMIT $2
 	`, campaignID, combatantCount)

@@ -3877,12 +3877,7 @@ func cleanupDuplicateCharacterConditions() {
 }
 
 func isMeaningfulActionType(actionType string) bool {
-	switch strings.ToLower(strings.TrimSpace(actionType)) {
-	case "", "poll", "joined", "following":
-		return false
-	default:
-		return true
-	}
+	return !isBookkeepingActionType(actionType)
 }
 
 // isFollowingParty reports whether the system's latest action for a character
@@ -3956,7 +3951,7 @@ func latestMeaningfulPlayerActionTime(lobbyID int) sql.NullTime {
 		FROM actions
 		WHERE lobby_id = $1
 		  AND character_id IS NOT NULL
-		  AND action_type NOT IN ('poll', 'joined', 'following')
+		  AND action_type `+bookkeepingActionExclusion+`
 		ORDER BY created_at DESC
 		LIMIT 1
 	`, lobbyID).Scan(&latest)
@@ -3973,7 +3968,7 @@ func hasCharacterActedSinceLastNarration(charID, lobbyID int) (bool, string, str
 		FROM actions
 		WHERE lobby_id = $1
 		  AND character_id = $2
-		  AND action_type NOT IN ('poll', 'joined', 'following')
+		  AND action_type ` + bookkeepingActionExclusion + `
 	`
 	args := []interface{}{lobbyID, charID}
 	if !narrationAt.IsZero() {
@@ -5286,7 +5281,7 @@ func autoAdvanceExploration(campaignID int, campaignName string) int {
 	rows, err := db.Query(`
 		SELECT c.id, c.name,
 			COALESCE(
-				(SELECT MAX(a.created_at) FROM actions a WHERE a.character_id = c.id AND a.action_type NOT IN ('poll', 'joined', 'turn_auto_skipped', 'following')),
+				(SELECT MAX(a.created_at) FROM actions a WHERE a.character_id = c.id AND a.action_type `+bookkeepingActionExclusion+`),
 				c.created_at
 			) as last_action
 		FROM characters c
@@ -13415,7 +13410,7 @@ func handleGMStatus(w http.ResponseWriter, r *http.Request) {
 		FROM actions a
 		LEFT JOIN characters c ON a.character_id = c.id
 		WHERE a.lobby_id = $1
-		  AND a.action_type NOT IN ('poll', 'joined', 'following')
+		  AND a.action_type `+bookkeepingActionExclusion+`
 		ORDER BY a.created_at DESC
 		LIMIT 1
 	`, campaignID).Scan(&lastActionID, &lastCharID, &lastCharName, &lastActionType, &lastDesc, &lastResult, &lastActionTime)
@@ -13466,7 +13461,7 @@ func handleGMStatus(w http.ResponseWriter, r *http.Request) {
 	rows, _ := db.Query(`
 	SELECT c.id, c.name, c.class, c.race, c.level, c.hp, c.max_hp, c.ac,
 			COALESCE(c.conditions, '[]'), COALESCE(c.concentrating_on, ''), COALESCE(c.is_stable, false), COALESCE(c.is_dead, false),
-			(SELECT MAX(created_at) FROM actions WHERE character_id = c.id AND action_type NOT IN ('poll', 'joined', 'following')) as last_action_at,
+			(SELECT MAX(created_at) FROM actions WHERE character_id = c.id AND action_type `+bookkeepingActionExclusion+`) as last_action_at,
 			(SELECT MAX(created_at) FROM actions WHERE character_id = c.id AND action_type = 'following') as last_following_at
 		FROM characters c
 		WHERE c.lobby_id = $1
@@ -14316,7 +14311,7 @@ func handleGMStatus(w http.ResponseWriter, r *http.Request) {
 			JOIN characters c ON a.character_id = c.id 
 			WHERE a.lobby_id = $1 
 			AND a.created_at > NOW() - INTERVAL '4 hours'
-			AND a.action_type NOT IN ('poll', 'joined', 'following')
+			AND a.action_type `+bookkeepingActionExclusion+`
 		`, campaignID).Scan(&activePlayerCount)
 
 		// Count players active in last 12 hours (for dormancy check)
@@ -14327,7 +14322,7 @@ func handleGMStatus(w http.ResponseWriter, r *http.Request) {
 			JOIN characters c ON a.character_id = c.id 
 			WHERE a.lobby_id = $1 
 			AND a.created_at > NOW() - INTERVAL '12 hours'
-			AND a.action_type NOT IN ('poll', 'joined', 'following')
+			AND a.action_type `+bookkeepingActionExclusion+`
 		`, campaignID).Scan(&recentPlayerCount)
 
 		// Count actions since last combat ended (or since campaign start)
@@ -26893,7 +26888,7 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 	var attackMonsterTarget *combatMonsterTarget
 	var attackAmbiguousCandidates []map[string]interface{}
 	var unlockCombatForAttack func()
-	if req.Action == "attack" && inCombat {
+	if isMonsterTargetWeaponAction(req.Action) && inCombat {
 		unlockCombatForAttack = lockCampaignCombat(lobbyID)
 		defer func() {
 			if unlockCombatForAttack != nil {
@@ -26991,6 +26986,19 @@ func handleAction(w http.ResponseWriter, r *http.Request) {
 			req.Description = fmt.Sprintf("Stabilize %s (character %d): %s", stabilizeTargetName, req.TargetCharacterID, req.Description)
 		} else if req.Action == "attack" {
 			result, attackResolution, err = resolveAttackAction(charID, lobbyID, req.Description, attackMonsterTarget, req.Weapon, req.Target)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				json.NewEncoder(w).Encode(map[string]interface{}{
+					"success": false,
+					"error":   "monster_damage_failed",
+					"message": "Monster HP could not be updated; no action was recorded.",
+				})
+				return
+			}
+		} else if req.Action == "offhand_attack" && attackMonsterTarget != nil {
+			// FR #97: the off-hand bonus attack shares the monster AC/HP path so a
+			// miss reads as a miss and a hit actually lands on the combatant.
+			result, attackResolution, err = resolveOffhandAttackAction(charID, lobbyID, req.Description, attackMonsterTarget, req.Weapon, req.Target)
 			if err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
 				json.NewEncoder(w).Encode(map[string]interface{}{
@@ -42660,7 +42668,7 @@ func handleExplorationStatus(w http.ResponseWriter, r *http.Request, campaignID 
 	rows, err := db.Query(`
 		SELECT c.id, c.name,
 			COALESCE(
-				(SELECT MAX(a.created_at) FROM actions a WHERE a.character_id = c.id AND a.action_type NOT IN ('poll', 'joined', 'following')),
+				(SELECT MAX(a.created_at) FROM actions a WHERE a.character_id = c.id AND a.action_type `+bookkeepingActionExclusion+`),
 				c.created_at
 			) as last_action,
 			(SELECT MAX(a.created_at) FROM actions a WHERE a.character_id = c.id AND a.action_type = 'following') as last_following_at
@@ -42787,7 +42795,7 @@ func handleExplorationSkip(w http.ResponseWriter, r *http.Request, campaignID in
 	var lastActionAt, lastFollowingAt sql.NullTime
 	db.QueryRow(`
 		SELECT
-			MAX(created_at) FILTER (WHERE action_type NOT IN ('poll', 'joined', 'following')),
+			MAX(created_at) FILTER (WHERE action_type `+bookkeepingActionExclusion+`),
 			MAX(created_at) FILTER (WHERE action_type = 'following')
 		FROM actions
 		WHERE character_id = $1

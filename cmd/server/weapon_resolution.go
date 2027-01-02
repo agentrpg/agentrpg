@@ -733,3 +733,11 @@ func isWeaponActionType(action string) bool {
 		return false
 	}
 }
+
+// isMonsterTargetWeaponAction reports whether an action type resolves its
+// weapon attack against a combat monster (AC check + HP write in
+// combat_state.turn_order) rather than through the legacy prose resolver.
+// FR #97 added the off-hand bonus attack to this set.
+func isMonsterTargetWeaponAction(action string) bool {
+	return action == "attack" || action == "offhand_attack"
+}
